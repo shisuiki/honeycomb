@@ -1,6 +1,12 @@
-# Zeagarden
+# Honeycomb
 
-A collection of optimized multi-kernels and model-specific serving packages.
+![Honeycomb v0.1.0 — Tiny local swarms on sm_70](docs/assets/honeycomb_splash.png)
+
+A collection of optimized multi-kernels and model-specific serving packages for Volta (`sm_70`) — pairing trained zero-KV `DFly2-KV` speculative drafters with training-free `GLA-g4` KV compression on top of unmodified `1Cat-vLLM v1.5.4`.
+
+- **Release**: [`v0.1.0`](https://github.com/shisuiki/honeycomb/releases/tag/v0.1.0) · [github.com/shisuiki/honeycomb](https://github.com/shisuiki/honeycomb)
+- **Checkpoints & Drafters**: [`hedgedhog/Qwen3.8-27B-GLA-g4-DFly2`](https://huggingface.co/hedgedhog/Qwen3.8-27B-GLA-g4-DFly2) · [`hedgedhog/Inkling-2-Mini-GLA-g4-DFly2`](https://huggingface.co/hedgedhog/Inkling-2-Mini-GLA-g4-DFly2)
+- **On-Policy Rollout Datasets**: [`hedgedhog/Qwen3.8-27B-OnPolicy-Targeted-250M`](https://huggingface.co/datasets/hedgedhog/Qwen3.8-27B-OnPolicy-Targeted-250M) · [`hedgedhog/Inkling-2-Mini-OnPolicy-500M`](https://huggingface.co/datasets/hedgedhog/Inkling-2-Mini-OnPolicy-500M)
 
 ## Packages
 
@@ -14,7 +20,7 @@ Both Volta packages register via standard `vllm.general_plugins` entry points on
 ## Repository Layout
 
 ```text
-Zeagarden/
+honeycomb/
 ├── docs/                  # Centralized documentation & diagrams
 │   ├── qwen3-27b.md
 │   ├── inkling2-mini.md
@@ -35,9 +41,10 @@ Zeagarden/
    pip install https://github.com/1CatAI/1Cat-vLLM/releases/download/v1.5.4/1cat_vllm-1.5.4%2Bcu128-cp312-cp312-linux_x86_64.whl
    ```
 
-2. Install either or both packages (editable, no build isolation):
+2. Clone Honeycomb and install either or both packages (editable, no build isolation):
 
    ```bash
+   git clone https://github.com/shisuiki/honeycomb.git && cd honeycomb
    pip install --no-build-isolation --no-deps -e packages/q27fuse
    pip install --no-build-isolation --no-deps -e packages/inkling-v100
    ```
@@ -51,13 +58,16 @@ Zeagarden/
 
 4. Serve:
 
-   - **Qwen3.8-27B**:
+   - **Qwen3.8-27B** *(prebuilt `GLA-g4` / `H_32` weights under `weights/qwen3-27b/`; trained `DFly2-KV` drafter — root BF16 & `nvfp4_fp8/` — plus `gla_g4/` projectors on [`hedgedhog/Qwen3.8-27B-GLA-g4-DFly2`](https://huggingface.co/hedgedhog/Qwen3.8-27B-GLA-g4-DFly2))*:
      ```bash
      MODEL_DIR=/path/to/Qwen3.8-27B-NVFP4 packages/q27fuse/tools/serve_q27.sh
-     # Optional zero-KV DFly2-KV drafter:
-     MODEL_DIR=/path/to/Qwen3.8-27B-NVFP4 SPEC=dfly2 Q27_DFLY2_CKPT=/path/to/dfly2_nvfp4_fp8.safetensors packages/q27fuse/tools/serve_q27.sh
+     # Optional trained zero-KV DFly2-KV drafter (NVFP4-FP8 quantized, from hedgedhog/Qwen3.8-27B-GLA-g4-DFly2):
+     hf download hedgedhog/Qwen3.8-27B-GLA-g4-DFly2 --local-dir ./Qwen3.8-27B-GLA-g4-DFly2
+     MODEL_DIR=/path/to/Qwen3.8-27B-NVFP4 SPEC=dfly2 \
+       Q27_DFLY2_CKPT=./Qwen3.8-27B-GLA-g4-DFly2/nvfp4_fp8 \
+       packages/q27fuse/tools/serve_q27.sh
      ```
-   - **Inkling-2-Mini** (uses prebuilt LFS weights under `weights/inkling2-mini/`):
+   - **Inkling-2-Mini** *(prebuilt FP8 dense / `GLA-g4` weights under `weights/inkling2-mini/`; trained `DFly2-KV` drafter at repo root plus `fp8_dense/` & `gla_g4/` on [`hedgedhog/Inkling-2-Mini-GLA-g4-DFly2`](https://huggingface.co/hedgedhog/Inkling-2-Mini-GLA-g4-DFly2))*:
      ```bash
      # Native DSpark7 drafter:
      python3 packages/inkling-v100/tools/prepare_dspark.py --model-dir /path/to/Inkling-2-Mini --out-dir ./dspark_draft
@@ -65,9 +75,10 @@ Zeagarden/
        INKLING_FP8_DENSE_PATH=weights/inkling2-mini/inkling2_fp8_dense_absmax.safetensors \
        packages/inkling-v100/tools/serve_inkling.sh
 
-     # Or zero-KV DFly2-KV drafter (0 B draft KV, +22% Exact / +35% FP8 / +45% GLA+ELR KV capacity):
-     MODEL_DIR=/path/to/Inkling-2-Mini DFLY2_DIR=/path/to/Inkling-2-Mini-DFly2-Pilot \
-       INKLING_FP8_DENSE_PATH=weights/inkling2-mini/inkling2_fp8_dense_absmax.safetensors \
+     # Or trained zero-KV DFly2-KV drafter (from hedgedhog/Inkling-2-Mini-GLA-g4-DFly2):
+     hf download hedgedhog/Inkling-2-Mini-GLA-g4-DFly2 --local-dir ./Inkling-2-Mini-GLA-g4-DFly2
+     MODEL_DIR=/path/to/Inkling-2-Mini DFLY2_DIR=./Inkling-2-Mini-GLA-g4-DFly2 \
+       INKLING_FP8_DENSE_PATH=./Inkling-2-Mini-GLA-g4-DFly2/fp8_dense/inkling2_fp8_dense_absmax.safetensors \
        packages/inkling-v100/tools/serve_inkling.sh
      ```
 

@@ -48,7 +48,7 @@ ARGS=(
 
 if [ "$SPEC" = "dfly2" ]; then
   if [ -z "${Q27_DFLY2_CKPT:-}" ]; then
-    echo "SPEC=dfly2 requires Q27_DFLY2_CKPT=/path/to/Qwen3.8-27B-DFly2-Pilot-NVFP4-FP8" >&2
+    echo "SPEC=dfly2 requires Q27_DFLY2_CKPT=/path/to/Qwen3.8-27B-GLA-g4-DFly2/nvfp4_fp8 (see https://huggingface.co/hedgedhog/Qwen3.8-27B-GLA-g4-DFly2)" >&2
     exit 1
   fi
   export Q27_SPEC_K="${Q27_SPEC_K:-5@1,3@4,2@17}"

@@ -4,8 +4,8 @@
 # Usage:
 #   # Native DSpark7 drafter:
 #   MODEL_DIR=/path/to/Inkling-2-Mini DSPARK_DIR=/path/to/dspark_draft ./serve_inkling.sh
-#   # Zero-KV DFly2-KV drafter (0 B draft KV, zero draft prefill, zero-retrain GLA-g4):
-#   MODEL_DIR=/path/to/Inkling-2-Mini DFLY2_DIR=/path/to/Inkling-2-Mini-DFly2-Pilot ./serve_inkling.sh
+#   # Zero-KV DFly2-KV drafter (0 B draft KV, zero draft prefill; see https://huggingface.co/hedgedhog/Inkling-2-Mini-GLA-g4-DFly2):
+#   MODEL_DIR=/path/to/Inkling-2-Mini DFLY2_DIR=/path/to/Inkling-2-Mini-GLA-g4-DFly2 ./serve_inkling.sh
 #
 # Optional env vars:
 #   DFLY2_DIR=<path>               Zero-KV DFly2-KV drafter directory (takes precedence over DSPARK_DIR)

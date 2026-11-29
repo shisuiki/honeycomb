@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // attn_rel_pf_wmma.cu - Volta (sm_70) 3-head-shared WMMA m16n16k16 prefill attention
 // kernel with on-the-fly Tensor-Core `R @ rel_proj` and separate paged FP16 / FP8 E4M3FN
-// KV caches for Inkling-2 (`Zeagarden/packages/inkling-v100`).
+// KV caches for Inkling-2 (`Honeycomb/packages/inkling-v100`).
 //
 // Design highlights:
 //   - 1 CTA per (16 * NTT query tokens, KV head, request); each warp owns 16 consecutive
