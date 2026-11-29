@@ -1,0 +1,14 @@
+[Unit]
+Description=V100 HBM2 1053 MHz unlock + persistence mode + bin-matched power limits
+After=nvidia-persistenced.service local-fs.target
+Wants=nvidia-persistenced.service
+Before=systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/v100-startup-tune.sh
+ExecStop=/usr/local/sbin/v100-unlock restore
+
+[Install]
+WantedBy=multi-user.target

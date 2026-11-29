@@ -1,0 +1,11 @@
+[Unit]
+Description=Run V100 Tier-1 sparse canary probe every 4 hours (idle-gated)
+
+[Timer]
+OnBootSec=20min
+OnUnitActiveSec=4h
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

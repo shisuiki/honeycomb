@@ -24,10 +24,13 @@ honeycomb/
 ├── docs/                  # Centralized documentation & diagrams
 │   ├── qwen3-27b.md
 │   ├── inkling2-mini.md
+│   ├── v100-ops.md        # V100 HBM2 unlock, power balancing, idle governor & ECC-off health ops
 │   └── assets/
 ├── packages/              # Self-contained, model/runtime-independent packages
 │   ├── q27fuse/           # Qwen3.8-27B sm_70 plugin, CUDA kernels, tools, tests
 │   └── inkling-v100/      # Inkling-2-Mini sm_70 plugin, CUDA kernels, tools, tests
+├── tools/
+│   └── v100-ops/          # Card-to-card power sweep/balancer, idle SM governor, canary & VRAM scrub
 └── weights/               # Calibrated / quantized auxiliary safetensors (Git LFS)
     ├── qwen3-27b/         # GLA-g4 r=192/256 projectors + H_32 1-bit selection planes
     └── inkling2-mini/     # Offline absmax FP8 dense weights + GLA-g4 r=256 projectors + DSpark config
@@ -82,7 +85,7 @@ honeycomb/
        packages/inkling-v100/tools/serve_inkling.sh
      ```
 
-See [docs/qwen3-27b.md](docs/qwen3-27b.md) and [docs/inkling2-mini.md](docs/inkling2-mini.md) for architecture notes, benchmark tables, and optional flags.
+See [docs/qwen3-27b.md](docs/qwen3-27b.md), [docs/inkling2-mini.md](docs/inkling2-mini.md), and [docs/v100-ops.md](docs/v100-ops.md) (V100 HBM2 unlock, card-to-card power-knee balancing, warm-VRAM idle governor, and ECC-off canary/scrub ops) for architecture notes, benchmark tables, and optional flags.
 
 ## License
 

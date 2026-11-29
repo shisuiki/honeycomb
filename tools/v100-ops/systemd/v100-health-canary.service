@@ -1,0 +1,8 @@
+[Unit]
+Description=V100 Tier-1 sparse idle-gated canary probe + KV prefix-cache DRAM demotion
+After=network.target v100-unlock.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/v100-health
+ExecStart=/usr/bin/python3 /usr/local/sbin/v100_health_guard.py canary

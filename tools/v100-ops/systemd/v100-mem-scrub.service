@@ -1,0 +1,9 @@
+[Unit]
+Description=V100 Tier-2 idle-gated full-VRAM scrub + cold managed vLLM re-initialization
+After=network.target v100-unlock.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/v100-health
+ExecStart=/usr/bin/python3 /usr/local/sbin/v100_health_guard.py scrub
+TimeoutStartSec=4800

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run V100 Tier-2 full-VRAM scrub & cold vLLM re-init every 4 days at 04:00 (idle-gated)
+
+[Timer]
+OnCalendar=*-*-1/4 04:00:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

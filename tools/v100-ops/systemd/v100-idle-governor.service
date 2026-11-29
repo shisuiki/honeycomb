@@ -1,0 +1,19 @@
+[Unit]
+Description=V100 warm-VRAM idle SM-clock governor (135 MHz idle / parallel NVML wake)
+After=v100-unlock.service nvidia-persistenced.service
+Wants=v100-unlock.service
+
+[Service]
+Type=simple
+Environment="V100_IDLE_SEC=15"
+Environment="V100_IDLE_MHZ=135"
+Environment="V100_WAKE_DELTA_MW=5000"
+Environment="V100_SLEEP_POLL_MS=30"
+Environment="V100_ACTIVE_POLL_MS=500"
+ExecStart=/usr/local/sbin/v100-idle-governor
+ExecStopPost=-/usr/bin/nvidia-smi -rgc
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
