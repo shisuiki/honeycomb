@@ -257,6 +257,20 @@ def test_ring_apc_core_tracker_alignment_and_eviction():
     assert tracker.has_and_touch(2000)
 
 
+    # GPU + CPU aliasing shares 1 logical slot (zero double-counting)
+    tr2 = _RingAPCCoreTracker(anchor_gid=20, anchor_bs=32, stride_tokens=512, max_slots=320)
+    for i in range(64):
+        tr2.on_block_cached(20, 15, 3000 + i)
+        tr2.on_cpu_key_stored((20, i), gpu_block_id=3000 + i)
+    assert all(tr2.has_and_touch(3000 + i) for i in range(64))
+    assert all(tr2.has_and_touch_cpu((20, i)) for i in range(64))
+    tr2.on_block_evicted(3000)
+    assert not tr2.has_and_touch(3000)
+    assert tr2.has_and_touch_cpu((20, 0))
+    tr2.on_cpu_key_evicted((20, 0))
+    assert not tr2.has_and_touch_cpu((20, 0))
+
+
 if __name__ == "__main__":
     test_ring_apc_core_tracker_alignment_and_eviction()
     print("PASS: test_ring_apc_core_tracker_alignment_and_eviction")

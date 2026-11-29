@@ -773,8 +773,8 @@ def _ensure_ring_runtime(vllm_config: VllmConfig, device: torch.device) -> _Ring
 class _RingAPCCoreTracker:
     """EngineCore-side stride-aligned prefix checkpoint tracker (GPU + optional CPU offload).
 
-    Mirrors anchor-group physical GPU `block_id`s and CPU offload `OffloadKey`s whose
-    conv checkpoints are guaranteed resident in every TP worker's `_RingAPCCheckpointPool`.
+    Mirrors every TP worker's `_RingAPCCheckpointPool` using refcounted logical slots so a
+    GPU block aliased to a CPU offload key occupies 1 logical slot instead of double-counting.
     """
 
     def __init__(
@@ -789,54 +789,114 @@ class _RingAPCCoreTracker:
         self.stride_tokens = stride_tokens
         self.stride_blocks = stride_tokens // anchor_bs
         self.max_slots = max(64, max_slots - RING_APC_CORE_MARGIN)
-        # Unified conservative LRU tracking both ("gpu", block_id) and ("cpu", offload_key)
-        self._live: OrderedDict[tuple[str, object], None] = OrderedDict()
+        self._next_slot_id: int = 1
+        self._gpu_to_slot: dict[int, int] = {}
+        self._cpu_to_slot: dict[object, int] = {}
+        self._slot_gpu: dict[int, set[int]] = {}
+        self._slot_cpu: dict[int, set[object]] = {}
+        self._lru: OrderedDict[int, None] = OrderedDict()
 
     def raise_max_slots(self, worker_max_slots: int) -> None:
         self.max_slots = max(self.max_slots, max(64, worker_max_slots - RING_APC_CORE_MARGIN))
 
-    def _insert(self, tag: str, key: object) -> None:
-        k = (tag, key)
-        if k in self._live:
-            self._live.move_to_end(k)
-            return
-        while len(self._live) >= self.max_slots:
-            self._live.popitem(last=False)
-        self._live[k] = None
+    def _evict_slot(self, slot: int) -> None:
+        self._lru.pop(slot, None)
+        for bid in self._slot_gpu.pop(slot, ()):
+            if self._gpu_to_slot.get(bid) == slot:
+                del self._gpu_to_slot[bid]
+        for key in self._slot_cpu.pop(slot, ()):
+            if self._cpu_to_slot.get(key) == slot:
+                del self._cpu_to_slot[key]
+
+    def _alloc_slot(self) -> int:
+        while len(self._lru) >= self.max_slots:
+            oldest, _ = self._lru.popitem(last=False)
+            self._evict_slot(oldest)
+        slot = self._next_slot_id
+        self._next_slot_id += 1
+        self._slot_gpu[slot] = set()
+        self._slot_cpu[slot] = set()
+        self._lru[slot] = None
+        return slot
+
+    def _release_if_empty(self, slot: int) -> None:
+        if not self._slot_gpu.get(slot) and not self._slot_cpu.get(slot):
+            self._slot_gpu.pop(slot, None)
+            self._slot_cpu.pop(slot, None)
+            self._lru.pop(slot, None)
+
+    def _detach_gpu(self, block_id: int) -> None:
+        old = self._gpu_to_slot.pop(block_id, None)
+        if old is not None:
+            gset = self._slot_gpu.get(old)
+            if gset is not None:
+                gset.discard(block_id)
+            self._release_if_empty(old)
+
+    def _detach_cpu(self, offload_key: object) -> None:
+        old = self._cpu_to_slot.pop(offload_key, None)
+        if old is not None:
+            cset = self._slot_cpu.get(old)
+            if cset is not None:
+                cset.discard(offload_key)
+            self._release_if_empty(old)
 
     def on_block_cached(self, group_id: int, logical_block_idx: int, block_id: int) -> None:
         if group_id != self.anchor_gid:
             return
         if (logical_block_idx + 1) % self.stride_blocks != 0:
             return
-        self._insert("gpu", block_id)
+        slot = self._gpu_to_slot.get(block_id)
+        if slot is not None:
+            self._lru.move_to_end(slot)
+            return
+        slot = self._alloc_slot()
+        self._gpu_to_slot[block_id] = slot
+        self._slot_gpu[slot].add(block_id)
 
     def on_block_evicted(self, block_id: int) -> None:
-        self._live.pop(("gpu", block_id), None)
+        self._detach_gpu(block_id)
 
     def has_and_touch(self, block_id: int) -> bool:
-        k = ("gpu", block_id)
-        if k not in self._live:
+        slot = self._gpu_to_slot.get(block_id)
+        if slot is None:
             return False
-        self._live.move_to_end(k)
+        self._lru.move_to_end(slot)
         return True
 
-    def on_cpu_key_stored(self, offload_key: object) -> None:
-        self._insert("cpu", offload_key)
+    def on_cpu_key_stored(self, offload_key: object, gpu_block_id: int | None = None) -> None:
+        existing_cpu_slot = self._cpu_to_slot.get(offload_key)
+        gpu_slot = self._gpu_to_slot.get(gpu_block_id) if gpu_block_id is not None else None
+        if gpu_slot is not None:
+            if existing_cpu_slot == gpu_slot:
+                self._lru.move_to_end(gpu_slot)
+                return
+            if existing_cpu_slot is not None:
+                self._detach_cpu(offload_key)
+            self._cpu_to_slot[offload_key] = gpu_slot
+            self._slot_cpu[gpu_slot].add(offload_key)
+            self._lru.move_to_end(gpu_slot)
+            return
+        if existing_cpu_slot is not None:
+            self._lru.move_to_end(existing_cpu_slot)
+            return
+        slot = self._alloc_slot()
+        self._cpu_to_slot[offload_key] = slot
+        self._slot_cpu[slot].add(offload_key)
 
     def on_cpu_key_evicted(self, offload_key: object) -> None:
-        self._live.pop(("cpu", offload_key), None)
+        self._detach_cpu(offload_key)
 
     def has_and_touch_cpu(self, offload_key: object) -> bool:
-        k = ("cpu", offload_key)
-        if k not in self._live:
+        slot = self._cpu_to_slot.get(offload_key)
+        if slot is None:
             return False
-        self._live.move_to_end(k)
+        self._lru.move_to_end(slot)
         return True
 
     def clear_cpu_keys(self) -> None:
-        for k in [key for key in self._live if key[0] == "cpu"]:
-            self._live.pop(k, None)
+        for key in list(self._cpu_to_slot.keys()):
+            self._detach_cpu(key)
 
 
 _ACTIVE_CORE_TRACKER: _RingAPCCoreTracker | None = None
@@ -1160,11 +1220,16 @@ def _install_ring_apc_offload_scheduler_hooks() -> None:
                 if job_status is None or req_status is None:
                     continue
                 job_keys = job_status.keys
-                anchor_keys = req_status.group_states[gid].offload_keys
+                gs = req_status.group_states[gid]
+                anchor_keys = gs.offload_keys
+                gpu_ids = getattr(gs, "block_ids", None)
+                if gpu_ids is None:
+                    gpu_ids = getattr(gs, "gpu_block_ids", None)
                 for b_idx in range(sblks - 1, len(anchor_keys), sblks):
                     key = anchor_keys[b_idx]
                     if key in job_keys:
-                        tracker.on_cpu_key_stored(key)
+                        g_bid = int(gpu_ids[b_idx]) if (gpu_ids is not None and b_idx < len(gpu_ids)) else None
+                        tracker.on_cpu_key_stored(key, gpu_block_id=g_bid)
         return meta
 
     def _wrapped_reset_cache(self):
