@@ -1,0 +1,507 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Volta sm_70 CUDA extension loader & runtime helpers for Inkling2 Tiered TS-QJL2(K6V4) Global KV."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import os
+import pathlib
+from typing import Any
+
+import torch
+
+from .attn_rel_dec_cuda import plan_rel_decode_splits, preallocate_workspace as preallocate_dec_ws
+
+_EXT: Any = None
+_LINEAR_SLOTS: dict[tuple[str, int | None], torch.Tensor] = {}
+_EMPTY_F32_BY_DEV: dict[tuple[str, int | None], torch.Tensor] = {}
+_STAGE_WS_BY_DEV: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_ACTIVE_OWNERS: list[Any] = []
+_PREALLOC_INSTALLED = False
+
+PT = 16
+HALF_B = 40
+SUB_BYTES = 2688
+MAX_B = 256
+MAX_PAGES_PER_SEQ = 8192  # supports up to 131,072 tokens/seq
+
+
+def _ensure_cuda_in_path() -> None:
+    if os.environ.get("CUDA_HOME"):
+        return
+    for cand in ("/usr/local/cuda", "/usr/local/cuda-12.9", "/usr/local/cuda-12.8", "/usr/local/cuda-12"):
+        if (pathlib.Path(cand) / "bin" / "nvcc").exists():
+            os.environ["CUDA_HOME"] = cand
+            path = os.environ.get("PATH", "")
+            bin_dir = str(pathlib.Path(cand) / "bin")
+            if bin_dir not in path.split(os.pathsep):
+                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
+            return
+
+
+def ts_qjl2_global_enabled() -> bool:
+    raw = os.environ.get("INKLING_TS_QJL2", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def ts_qjl2_top_frac_cfg() -> float:
+    return float(os.environ.get("INKLING_TS_TOP_FRAC", "0.125") or "0.125")
+
+
+def ts_qjl2_sinks_cfg() -> int:
+    v = int(os.environ.get("INKLING_TS_SINKS", "64") or "0")
+    return ((v + PT - 1) & ~(PT - 1)) if v > 0 else 0
+
+
+def ts_qjl2_recent_cfg() -> int:
+    v = int(os.environ.get("INKLING_TS_RECENT", "256") or "0")
+    return ((v + PT - 1) & ~(PT - 1)) if v > 0 else 0
+
+
+def ts_qjl2_hot_mb_cfg() -> float:
+    return float(os.environ.get("INKLING_TS_HOT_MB", "128") or "128")
+
+
+def layer_seeds(prefix: str, pass_idx: int, tp_rank: int) -> tuple[int, int, int]:
+    hk = hashlib.sha256(f"ink.tsqjl2.K.{prefix}.p{pass_idx}.r{tp_rank}".encode()).digest()
+    hq = hashlib.sha256(f"ink.tsqjl2.QJL.{prefix}.p{pass_idx}.r{tp_rank}".encode()).digest()
+    hv = hashlib.sha256(f"ink.tsqjl2.V.{prefix}.p{pass_idx}.r{tp_rank}".encode()).digest()
+    return (
+        int.from_bytes(hk[:4], "little"),
+        int.from_bytes(hq[:4], "little"),
+        int.from_bytes(hv[:4], "little"),
+    )
+
+
+def _ext_dir() -> pathlib.Path:
+    env_dir = os.environ.get("INKLING_V100_EXT_DIR")
+    if env_dir:
+        p = pathlib.Path(env_dir)
+    else:
+        p = pathlib.Path(__file__).resolve().parents[1] / "_ext"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def load_attn_rel_ts_qjl2_ext(verbose: bool = False) -> Any:
+    """Build (if needed) and import `inkling_attn_rel_ts_qjl2` from `csrc/attn_rel_ts_qjl2.cu`."""
+    global _EXT
+    if _EXT is not None:
+        return _EXT
+
+    csrc_path = pathlib.Path(__file__).resolve().parents[1] / "csrc" / "attn_rel_ts_qjl2.cu"
+    build_dir = _ext_dir() / "attn_rel_ts_qjl2"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    so_path = build_dir / "inkling_attn_rel_ts_qjl2.so"
+
+    rebuild = os.environ.get("INKLING_REBUILD_EXT") == "1"
+    if not rebuild and so_path.exists() and so_path.stat().st_mtime >= csrc_path.stat().st_mtime:
+        spec = importlib.util.spec_from_file_location("inkling_attn_rel_ts_qjl2", str(so_path))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _EXT = mod
+        return _EXT
+
+    _ensure_cuda_in_path()
+    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
+    from torch.utils.cpp_extension import load
+
+    _EXT = load(
+        name="inkling_attn_rel_ts_qjl2",
+        sources=[str(csrc_path)],
+        build_directory=str(build_dir),
+        extra_cuda_cflags=[
+            "-O3",
+            "-gencode=arch=compute_70,code=sm_70",
+            "-std=c++17",
+            "--ptxas-options=-v",
+        ],
+        extra_cflags=["-O3", "-std=c++17"],
+        verbose=verbose,
+    )
+    return _EXT
+
+
+def get_ts_linear_slots(num_tokens: int, device: torch.device) -> torch.Tensor:
+    key = (device.type, device.index)
+    ls = _LINEAR_SLOTS.get(key)
+    if ls is None or ls.numel() < num_tokens:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(f"TS-QJL2 linear_slots buffer too small for {num_tokens} tokens in capture")
+        ls = torch.arange(max(num_tokens, 8192), dtype=torch.int64, device=device)
+        _LINEAR_SLOTS[key] = ls
+    return ls[:num_tokens]
+
+
+def _get_empty_f32(device: torch.device) -> torch.Tensor:
+    key = (device.type, device.index)
+    t = _EMPTY_F32_BY_DEV.get(key)
+    if t is None:
+        if torch.cuda.is_current_stream_capturing():
+            return torch.empty((0,), dtype=torch.float32, device=device)
+        t = torch.empty((0,), dtype=torch.float32, device=device)
+        _EMPTY_F32_BY_DEV[key] = t
+    return t
+
+
+def get_ts_stage_ws(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (device.type, device.index)
+    ws = _STAGE_WS_BY_DEV.get(key)
+    if ws is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("attn_rel_ts_qjl2_cuda: stage workspace cannot be allocated inside capture")
+        ps = torch.empty((MAX_B * 2, MAX_PAGES_PER_SEQ), dtype=torch.float32, device=device)
+        pl = torch.empty((MAX_B * 2, MAX_PAGES_PER_SEQ), dtype=torch.int32, device=device)
+        pm = torch.empty((MAX_B * 2, MAX_PAGES_PER_SEQ), dtype=torch.int32, device=device)
+        ws = (ps, pl, pm)
+        _STAGE_WS_BY_DEV[key] = ws
+    return ws
+
+
+def get_pass_seeds(owner_mod: Any, pass_idx: int) -> tuple[int, int, int]:
+    eff_pass = 0 if (owner_mod.elr_global_kv or not owner_mod.pass_caches) else pass_idx
+    seeds = owner_mod._ts_seeds.get(eff_pass)
+    if seeds is None:
+        seeds = layer_seeds(owner_mod.prefix, eff_pass, owner_mod.tp_rank)
+        owner_mod._ts_seeds[eff_pass] = seeds
+    return seeds
+
+
+def ensure_ts_pool(
+    owner_mod: Any,
+    pass_idx: int,
+    key_cache: torch.Tensor,
+    max_num_seqs: int = 64,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+    torch.Tensor, torch.Tensor, torch.Tensor, int, int, int,
+]:
+    """Return per-(layer, pass) Tier-1/Tier-2 pool buffers, allocated lazily before CUDA graph capture."""
+    eff_pass = 0 if (owner_mod.elr_global_kv or not owner_mod.pass_caches) else pass_idx
+    pools = owner_mod._ts_pools
+    num_blocks = int(key_cache.shape[0])
+    page = int(key_cache.shape[1])
+    total_sub_h = num_blocks * (page // PT) * 2
+    cur = pools.get(eff_pass)
+    if cur is not None and cur[2].numel() == total_sub_h:
+        return cur
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("attn_rel_ts_qjl2_cuda: tiered pool cannot be allocated inside CUDA graph capture")
+    ext = load_attn_rel_ts_qjl2_ext()
+    dev = key_cache.device
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+
+    n_owners = max(1, len(_ACTIVE_OWNERS))
+    n_passes_per = 1 if (owner_mod.elr_global_kv or not owner_mod.pass_caches) else max(1, len(owner_mod.conv_states))
+    total_pools = n_owners * n_passes_per
+    per_pool_bytes = int((ts_qjl2_hot_mb_cfg() * (1 << 20)) / total_pools)
+    n_tot = max(512, per_pool_bytes // SUB_BYTES)
+
+    s_pages = (int(owner_mod._ts_sinks) // PT) * 2
+    r_pages = ((int(owner_mod._ts_recent) // PT + 2) * 2) if int(owner_mod._ts_recent) > 0 else 0
+    n_sink = min(n_tot // 6, max(16, max_num_seqs) * s_pages) if s_pages > 0 else 0
+    n_rec = min(n_tot // 2, max(16, max_num_seqs) * r_pages) if r_pages > 0 else 0
+    n_cold = max(128, n_tot - n_sink - n_rec)
+    n_tot = n_sink + n_rec + n_cold
+
+    host_k6v4 = ext.alloc_mapped_pinned_u8(total_sub_h * SUB_BYTES, idx)
+    hot_k6v4 = torch.empty((n_tot, SUB_BYTES), dtype=torch.uint8, device=dev)
+    hot_map = torch.full((total_sub_h,), -1, dtype=torch.int32, device=dev)
+    hot_owner = torch.full((n_tot,), -1, dtype=torch.int32, device=dev)
+    hot_sig = torch.zeros((n_tot,), dtype=torch.int64, device=dev)
+    hot_ref = torch.zeros((n_tot,), dtype=torch.int32, device=dev)
+    hot_cursors = torch.zeros((4,), dtype=torch.int32, device=dev)
+    hot_stats = torch.zeros((2,), dtype=torch.int64, device=dev)
+
+    res = (
+        host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+        hot_ref, hot_cursors, hot_stats, n_sink, n_rec, n_cold,
+    )
+    pools[eff_pass] = res
+    return res
+
+
+def register_ts_owner(owner_mod: Any) -> None:
+    global _PREALLOC_INSTALLED
+    if owner_mod not in _ACTIVE_OWNERS:
+        _ACTIVE_OWNERS.append(owner_mod)
+    if _PREALLOC_INSTALLED:
+        return
+    try:
+        from vllm.v1.worker.gpu import cudagraph_utils as CU
+
+        M = CU.CudaGraphManager
+        if not getattr(M, "_inkling_ts_prealloc", False):
+            prev = M.capture
+
+            def capture(self, *a, **kw):
+                try:
+                    dev = torch.device(self.device) if not isinstance(self.device, torch.device) else self.device
+                    if dev.type == "cuda":
+                        get_ts_linear_slots(8192, dev)
+                        get_ts_stage_ws(dev)
+                        preallocate_dec_ws(slots=65536, device=dev)
+                        cfg = getattr(self, "vllm_config", None)
+                        mseqs = int(cfg.scheduler_config.max_num_seqs) if cfg is not None else 64
+                        for owner in _ACTIVE_OWNERS:
+                            n_p = 1 if (owner.elr_global_kv or not owner.pass_caches) else len(owner.conv_states)
+                            for p in range(n_p):
+                                get_pass_seeds(owner, p)
+                                _, kvc = owner._pass_cache(p)
+                                if isinstance(kvc, torch.Tensor) and kvc.numel() > 0:
+                                    kc, _ = owner._split_kv_cache(kvc)
+                                    ensure_ts_pool(owner, p, kc, mseqs)
+                except Exception:
+                    pass
+                return prev(self, *a, **kw)
+
+            M.capture = capture
+            M._inkling_ts_prealloc = True
+        _PREALLOC_INSTALLED = True
+    except Exception:
+        pass
+
+
+def ts_qjl2_scatter_write_cuda(
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    kv_slot_mapping: torch.Tensor,
+    *,
+    pool: tuple,
+    seed_k: int,
+    seed_qjl: int,
+    seed_v: int,
+    positions: torch.Tensor | None = None,
+    token_seq_lens: torch.Tensor | None = None,
+    sinks: int = 64,
+    recent: int = 256,
+) -> None:
+    ext = load_attn_rel_ts_qjl2_ext()
+    host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig, hot_ref, hot_cursors, _, n_sink, n_rec, _ = pool
+    ext.ts_qjl2_scatter_write(
+        k_in,
+        v_in,
+        key_cache.view(torch.uint8),
+        value_cache.view(torch.uint8),
+        kv_slot_mapping,
+        positions,
+        token_seq_lens,
+        host_k6v4,
+        hot_k6v4,
+        hot_map,
+        hot_owner,
+        hot_sig,
+        hot_ref,
+        hot_cursors,
+        int(sinks),
+        int(recent),
+        int(n_sink),
+        int(n_rec),
+        int(seed_k),
+        int(seed_qjl),
+        int(seed_v),
+    )
+
+
+def rel_ts_qjl2_decode_attention_cuda(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    rel_logits: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_query_len: int,
+    num_actual_tokens: int,
+    softmax_scale: float,
+    pool: tuple,
+    seed_k: int,
+    seed_qjl: int,
+    seed_v: int,
+    ts_sinks: int = 64,
+    ts_recent: int = 256,
+    top_frac: float = 0.125,
+    num_splits: int = 0,
+    track_stats: bool = False,
+) -> None:
+    T_total = q.shape[0]
+    if T_total == 0:
+        return
+    if num_splits <= 0:
+        num_splits = plan_rel_decode_splits(
+            False,
+            num_reqs=int(cache_seqlens.shape[0]),
+            max_query_len=max_query_len,
+            num_heads=6,
+            num_kv_heads=2,
+            rel_extent=1024,
+        )
+    ext = load_attn_rel_ts_qjl2_ext()
+    if num_splits > 1:
+        o_part, ml_part = preallocate_dec_ws(slots=T_total * 6 * num_splits, device=q.device)
+    else:
+        empty = _get_empty_f32(q.device)
+        o_part, ml_part = empty, empty
+    p_sc, p_sl, p_mp = get_ts_stage_ws(q.device)
+    host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig, hot_ref, hot_cursors, hot_stats, n_sink, n_rec, n_cold = pool
+    ext.attn_rel_ts_qjl2_dec_forward(
+        q,
+        key_cache.view(torch.uint8),
+        value_cache.view(torch.uint8),
+        rel_logits,
+        gate,
+        sinks,
+        out,
+        block_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        o_part,
+        ml_part,
+        p_sc,
+        p_sl,
+        p_mp,
+        host_k6v4,
+        hot_k6v4,
+        hot_map,
+        hot_owner,
+        hot_sig,
+        hot_ref,
+        hot_cursors,
+        hot_stats if track_stats else None,
+        int(max_query_len),
+        int(num_actual_tokens),
+        float(softmax_scale),
+        int(num_splits),
+        int(ts_sinks),
+        int(ts_recent),
+        float(top_frac),
+        int(n_sink),
+        int(n_rec),
+        int(n_cold),
+        int(seed_k),
+        int(seed_qjl),
+        int(seed_v),
+    )
+
+
+def rel_ts_qjl2_prefill_wmma_cuda(
+    q: torch.Tensor,
+    r: torch.Tensor,
+    rel_proj: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_query_len: int,
+    num_actual_tokens: int,
+    softmax_scale: float,
+    pool: tuple,
+    seed_k: int,
+    seed_v: int,
+) -> None:
+    if num_actual_tokens <= 0 or q.shape[0] == 0:
+        return
+    ext = load_attn_rel_ts_qjl2_ext()
+    host_k6v4, hot_k6v4, hot_map, _, hot_sig, _, _, _, _, _, _ = pool
+    ext.attn_rel_ts_qjl2_pf_wmma_forward(
+        q,
+        r,
+        rel_proj,
+        key_cache.view(torch.uint8),
+        value_cache.view(torch.uint8),
+        host_k6v4,
+        hot_k6v4,
+        hot_map,
+        hot_sig,
+        gate,
+        sinks,
+        out,
+        block_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        int(max_query_len),
+        int(num_actual_tokens),
+        float(softmax_scale),
+        int(seed_k),
+        int(seed_v),
+    )
+
+
+def dfly2_ts_qjl2_ctx_attn_cuda(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    rel_all: torch.Tensor,
+    out: torch.Tensor,
+    lse_out: torch.Tensor | None,
+    block_table: torch.Tensor,
+    ctx_lens: torch.Tensor,
+    anchor_pos: torch.Tensor,
+    o_part: torch.Tensor,
+    ml_part: torch.Tensor,
+    *,
+    Q: int,
+    slot_fixed: int,
+    softmax_scale: float,
+    num_splits: int,
+    pool: tuple,
+    seed_k: int,
+    seed_qjl: int,
+    seed_v: int,
+    ts_sinks: int = 64,
+    ts_recent: int = 256,
+    top_frac: float = 0.125,
+) -> None:
+    ext = load_attn_rel_ts_qjl2_ext()
+    p_sc, p_sl, p_mp = get_ts_stage_ws(q.device)
+    host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig, hot_ref, hot_cursors, _, n_sink, n_rec, n_cold = pool
+    ext.dfly2_ts_qjl2_ctx_attn_forward(
+        q,
+        key_cache.view(torch.uint8),
+        value_cache.view(torch.uint8),
+        rel_all,
+        out,
+        lse_out,
+        block_table,
+        ctx_lens,
+        anchor_pos,
+        o_part,
+        ml_part,
+        p_sc,
+        p_sl,
+        p_mp,
+        host_k6v4,
+        hot_k6v4,
+        hot_map,
+        hot_owner,
+        hot_sig,
+        hot_ref,
+        hot_cursors,
+        None,
+        int(Q),
+        int(slot_fixed),
+        float(softmax_scale),
+        int(num_splits),
+        int(ts_sinks),
+        int(ts_recent),
+        float(top_frac),
+        int(n_sink),
+        int(n_rec),
+        int(n_cold),
+        int(seed_k),
+        int(seed_qjl),
+        int(seed_v),
+    )

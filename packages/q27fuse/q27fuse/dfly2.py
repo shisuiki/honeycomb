@@ -6,9 +6,8 @@ Activated only when Q27_DFLY2_CKPT=<dir or model.safetensors> is set alongside
 Key properties:
   - 0 bytes of draft context KV: backbone layers {0, 1, 2} read target post-RoPE KV directly from
     Q27 layers [47, 55, 63] and AttentiveCorrection reads target layer 63 KV (with 0 writes to target KV).
-  - Exact zero-retrain compatibility with Q27_GLA_CKPT (GLA-g4 r=192 / r=256 compressed target KV):
-    projects draft q_nope through target's _gla_k_up_sc_cm, runs attn_gla_mq (+ optional LSE), and
-    fuses o_lat @ _gla_v_up_cm inside the ephemeral block merge / correction combine kernels.
+  - Zero-retrain compatibility across all target KV modes: Exact FP8, K8V4, TurboQuant K6V4, and
+    Tiered Two-Stage QJL2(K6V4).
   - Supports quantized checkpoints produced by tools/quantize_dfly2.py:
       * nvfp4_fp8 (~267 MB/GPU TP4): NVFP4 backbone MLPs (mlp_fp4.cu) + FP8 QPN8 projections (fp8_lin.cu)
       * fp8_all   (~355 MB/GPU TP4): FP8 QPN8 across all 2D projections
@@ -529,11 +528,6 @@ class Q27DFly2Speculator(BaseSpeculator):
         dev = self.device
         B = self.max_num_reqs
         N6 = B * BLK
-        r_lat_max = 256
-        for m in self.target_attn_mods:
-            if getattr(m, "_gla_active", False):
-                r_lat_max = max(r_lat_max, int(m._gla_rank))
-        has_gla = any(getattr(m, "_gla_active", False) for m in self.target_attn_mods)
 
         bufs = {
             # Extracted inputs
@@ -569,11 +563,6 @@ class Q27DFly2Speculator(BaseSpeculator):
             "top1_pairs": torch.empty(B, 2, dtype=torch.float32, device=dev),
             "slot_pos_tmp": torch.empty(B, dtype=torch.int32, device=dev),
         }
-        if has_gla:
-            bufs["q_cat_b"] = torch.empty(N6, NQ_LOCAL, r_lat_max + 64, dtype=torch.float16, device=dev)
-            bufs["o_lat_b"] = torch.empty(N6, NQ_LOCAL, r_lat_max, dtype=torch.float16, device=dev)
-            bufs["q_cat_c"] = torch.empty(B, NQ_LOCAL, r_lat_max + 64, dtype=torch.float16, device=dev)
-            bufs["o_lat_c"] = torch.empty(B, NQ_LOCAL, r_lat_max, dtype=torch.float16, device=dev)
         if N6 >= 169:
             bufs["mlp_mid_b"] = torch.empty(N6, I_LOCAL, dtype=torch.float16, device=dev)
             bufs["mlp_out_b"] = torch.empty(N6, H_DIM, dtype=torch.float16, device=dev)
@@ -581,8 +570,7 @@ class Q27DFly2Speculator(BaseSpeculator):
         self._slot_idx_tensors = [torch.tensor(i, dtype=torch.int64, device=dev) for i in range(self.num_speculative_steps)]
         if self.tp_rank == 0:
             mb = sum(t.numel() * t.element_size() for t in bufs.values()) / 1e6
-            log.warning("q27fuse.dfly2: preallocated %.1f MB scratch buffers (max_num_reqs=%d, gla=%s)",
-                        mb, B, has_gla)
+            log.warning("q27fuse.dfly2: preallocated %.1f MB scratch buffers (max_num_reqs=%d)", mb, B)
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode, capture_context=None) -> None:
         self._cudagraph_mode = cudagraph_mode
@@ -612,18 +600,13 @@ class Q27DFly2Speculator(BaseSpeculator):
     def _ensure_kv_ready(self) -> None:
         if self._kv_ready:
             return
-        from . import attnv, gla, k8v4, shortpf
+        from . import attnv, k8v4, shortpf
         attnv.workspace(self.device, 1)
         dev_idx = self.device.index if self.device.index is not None else torch.cuda.current_device()
         if shortpf.SPF_FP8 and self.max_num_reqs * BLK >= 100:
             shortpf.fp8_short_ext().init(dev_idx)
         if shortpf.SPF_MLP and self.max_num_reqs * BLK >= 169:
             shortpf.mlp_short_ext().init(dev_idx)
-        if any(getattr(m, "_gla_active", False) for m in self.target_attn_mods):
-            gla._ensure_workspace(self.device, 1)
-            for m in self.target_attn_mods:
-                if getattr(m, "_gla_active", False):
-                    gla._ensure_runtime_buffers(m, self.device, torch.float16)
         if any(getattr(m, "_k8v4_active", False) for m in self.target_attn_mods):
             from vllm.v1.attention.backends.flash_v100 import kv_layout as _kv_layout
             k8v4._ensure_workspace(self.device, 1)
@@ -635,6 +618,30 @@ class Q27DFly2Speculator(BaseSpeculator):
                     if isinstance(kv_t, torch.Tensor) and kv_t.numel() > 0:
                         kc, _ = _kv_layout.split_paged_kv_cache(kv_t)
                         k8v4._ensure_exact_pool(m, kc, self.max_num_reqs)
+        if any(getattr(m, "_k6v4_active", False) for m in self.target_attn_mods):
+            from . import k6v4
+            from vllm.v1.attention.backends.flash_v100 import kv_layout as _kv_layout
+            k6v4._ensure_workspace(self.device, 1)
+            for m in self.target_attn_mods:
+                if getattr(m, "_k6v4_active", False):
+                    k6v4._ensure_runtime_buffers(m, self.device)
+                    kv_raw = getattr(m.attn, "kv_cache", None)
+                    kv_t = kv_raw[0] if isinstance(kv_raw, (list, tuple)) and len(kv_raw) > 0 else kv_raw
+                    if isinstance(kv_t, torch.Tensor) and kv_t.numel() > 0:
+                        kc, _ = _kv_layout.split_paged_kv_cache(kv_t)
+                        k6v4._ensure_exact_pool(m, kc, self.max_num_reqs)
+        if any(getattr(m, "_ts_active", False) for m in self.target_attn_mods):
+            from . import ts_qjl2
+            from vllm.v1.attention.backends.flash_v100 import kv_layout as _kv_layout
+            ts_qjl2._ensure_workspace(self.device, 1)
+            for m in self.target_attn_mods:
+                if getattr(m, "_ts_active", False):
+                    ts_qjl2._ensure_runtime_buffers(m, self.device)
+                    kv_raw = getattr(m.attn, "kv_cache", None)
+                    kv_t = kv_raw[0] if isinstance(kv_raw, (list, tuple)) and len(kv_raw) > 0 else kv_raw
+                    if isinstance(kv_t, torch.Tensor) and kv_t.numel() > 0:
+                        kc, _ = _kv_layout.split_paged_kv_cache(kv_t)
+                        ts_qjl2._ensure_tiered_pool(m, kc, self.max_num_reqs)
         self._kv_ready = True
 
     def _run_target_kv_attn(
@@ -646,27 +653,15 @@ class Q27DFly2Speculator(BaseSpeculator):
         lens: torch.Tensor,
         out_exact: torch.Tensor,
         lse_out: torch.Tensor | None,
-        anchor_pos: torch.Tensor,
-        stride_blk: int,
-        slot_fixed: int,
         skip_attn: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Read target layer's shared KV cache (Exact E4M3 or GLA-g4) without writing anything.
-
-        Returns (o_tensor, w_v_up_cm_or_None).
-        """
+    ) -> torch.Tensor:
+        """Read target layer's shared KV cache (Exact FP8, K8V4, TurboQuant K6V4, or TS-QJL2) without writing."""
         m = self.target_attn_mods[layer_idx_in_list]
-        is_gla = bool(getattr(m, "_gla_active", False))
         if skip_attn:
             if lse_out is not None:
                 lse_out.fill_(float("-inf"))
-            if is_gla:
-                r_lat = int(m._gla_rank)
-                o_lat = (self._bufs["o_lat_b"] if Q == BLK else self._bufs["o_lat_c"])[:B * Q, :, :r_lat]
-                o_lat.zero_()
-                return o_lat, m._gla_v_up_cm
             out_exact.zero_()
-            return out_exact, None
+            return out_exact
 
         from vllm.v1.attention.backends.flash_v100 import kv_layout as _kv_layout
         kv_raw = m.attn.kv_cache
@@ -676,24 +671,6 @@ class Q27DFly2Speculator(BaseSpeculator):
             k_cache = k_cache.view(torch.uint8)
             v_cache = v_cache.view(torch.uint8)
         bt = self.block_tables.input_block_tables[self.target_kv_group_ids[layer_idx_in_list]][:B]
-
-        if is_gla:
-            from . import gla
-            r_lat = int(m._gla_rank)
-            row_b = r_lat + 64
-            q_cat_full = self._bufs["q_cat_b"] if Q == BLK else self._bufs["q_cat_c"]
-            o_lat_full = self._bufs["o_lat_b"] if Q == BLK else self._bufs["o_lat_c"]
-            q_cat = q_cat_full[:B * Q, :, :row_b].contiguous()
-            o_lat = o_lat_full[:B * Q, :, :r_lat].contiguous()
-            dfly2_ext().gla_q_absorb(q, anchor_pos, stride_blk, slot_fixed, m._gla_k_up_sc_cm, q_cat)
-            po, pml, cnt = gla._ensure_workspace(self.device, 1)[:3]
-            s_req = gla._pick_splits(B, Q, r_lat)
-            sep = gla._gla_sep_cfg()
-            gla.gla_ext().attn_gla_mq(
-                q_cat, k_cache, v_cache, bt, lens, o_lat, po, pml, cnt,
-                SCALE, float(m._gla_kv_scale), Q, s_req, 1, sep, lse_out,
-            )
-            return o_lat, m._gla_v_up_cm
 
         if getattr(m, "_k8v4_active", False):
             from . import k8v4
@@ -706,7 +683,40 @@ class Q27DFly2Speculator(BaseSpeculator):
                 Q, s_req, 1, bool(m._k8v4_h32),
                 None, lse_out, m._k8v4_exact_map, m._k8v4_exact_sig, m._k8v4_exact_v,
             )
-            return out_exact, None
+            return out_exact
+
+        if getattr(m, "_k6v4_active", False):
+            from . import k6v4
+            k6v4._ensure_exact_pool(m, k_cache, self.max_num_reqs)
+            po, pml = k6v4._ensure_workspace(self.device, 1)[:2]
+            s_req = k6v4._pick_splits(B, Q)
+            k6v4.k6v4_ext().attn_k6v4_mq(
+                q, k_cache, v_cache, bt, lens, out_exact, po, pml,
+                SCALE, float(m.attn._k_scale_float), float(m.attn._v_scale_float),
+                Q, s_req, 1, int(m._k6v4_seed_k), int(m._k6v4_seed_v),
+                None, lse_out, m._k6v4_exact_map, m._k6v4_exact_sig, m._k6v4_exact_v,
+            )
+            return out_exact
+
+        if getattr(m, "_ts_active", False):
+            from . import ts_qjl2
+            ts_qjl2._ensure_tiered_pool(m, k_cache, self.max_num_reqs)
+            po, pml, _, p_sc, p_sl, p_mp = ts_qjl2._ensure_workspace(self.device, 1)
+            s_req = ts_qjl2._pick_splits(B, Q)
+            ts_qjl2.ts_qjl2_ext().attn_ts_qjl2_mq(
+                q, k_cache, v_cache, bt, lens, out_exact, po, pml,
+                p_sc[:B], p_sl[:B], p_mp[:B],
+                m._ts_host_k6v4, m._ts_hot_k6v4,
+                m._ts_hot_map, m._ts_hot_owner, m._ts_hot_sig,
+                m._ts_hot_ref, m._ts_hot_cursors, m._ts_hot_stats,
+                SCALE, float(m.attn._k_scale_float), float(m.attn._v_scale_float),
+                Q, s_req, 1,
+                int(m._ts_sinks), int(m._ts_recent), float(m._ts_top_frac),
+                int(m._ts_n_sink_slots), int(m._ts_n_rec_slots), int(m._ts_n_cold_slots),
+                int(m._ts_seed_k), int(m._ts_seed_qjl), int(m._ts_seed_v),
+                None, lse_out,
+            )
+            return out_exact
 
         from . import attnv
         po, pml, cnt = attnv.workspace(self.device, 1)
@@ -719,7 +729,7 @@ class Q27DFly2Speculator(BaseSpeculator):
             SCALE, float(m.attn._k_scale_float), float(m.attn._v_scale_float),
             Q, nw, S, mt, ng, pd, pf, rs, sep, lse_out,
         )
-        return out_exact, None
+        return out_exact
 
     def _local_top1_pair(self, h_corr: torch.Tensor, B: int) -> torch.Tensor | None:
         """Compute rank-local (best_score_f32, global_tok_f32) [B, 2] without any TP communication."""
@@ -822,10 +832,10 @@ class Q27DFly2Speculator(BaseSpeculator):
             layer = m.layers[li]
             layer.qkv_proj.forward_into(x_norm, qkv_b)
             ext.stage_b_qk_prep(qkv_b, anchor_pos, layer.q_norm, layer.k_norm, q_b, k_blk_b, v_blk_b, EPS)
-            o_in, w_v_up_cm = self._run_target_kv_attn(
-                li, q_b, B, BLK, ctx_len_6, o_ctx_b, lse_ctx_b, anchor_pos, BLK, 0, skip_attn=skip_attn,
+            o_in = self._run_target_kv_attn(
+                li, q_b, B, BLK, ctx_len_6, o_ctx_b, lse_ctx_b, skip_attn=skip_attn,
             )
-            ext.stage_b_merge(o_in, lse_ctx_b, q_b, k_blk_b, v_blk_b, qkv_b, w_v_up_cm, attn_out_b, SCALE)
+            ext.stage_b_merge(o_in, lse_ctx_b, q_b, k_blk_b, v_blk_b, qkv_b, attn_out_b, SCALE)
             o_part_b = torch.empty((N6, H_DIM), dtype=torch.float16, device=self.device)
             layer.o_proj.forward_into(attn_out_b, o_part_b)
             if has_fused_arn:
@@ -875,12 +885,12 @@ class Q27DFly2Speculator(BaseSpeculator):
             m.hc_mega_proj.forward_into(inp_c, mega_c)
             ext.stage_c_qk_silu(mega_c, anchor_pos, m.hc_q_norm, m.hc_k_blk_norm,
                                 q_c, blk_k_c, blk_v_c, mid_c, slot, EPS)
-            o_in_c, w_v_up_c = self._run_target_kv_attn(
-                2, q_c, B, 1, ctx_len, o_ctx_c, None, anchor_pos, 0, slot, skip_attn=skip_attn,
+            o_in_c = self._run_target_kv_attn(
+                2, q_c, B, 1, ctx_len, o_ctx_c, None, skip_attn=skip_attn,
             )
             ext.stage_c_combine(o_in_c, q_c, blk_k_c, blk_v_c, gate_raw,
                                 m.hc_block_gate_bias, m.hc_block_rel_bias, m.hc_block_sink,
-                                w_v_up_c, attn_out_c, slot, SCALE)
+                                attn_out_c, slot, SCALE)
             delta_c = torch.empty((B, H_DIM), dtype=torch.float16, device=self.device)
             m.hc_out_proj.forward_into(hc_out_in_c, delta_c)
             delta_red = tensor_model_parallel_all_reduce(delta_c)

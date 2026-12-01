@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Comprehensive numerical parity, Tier-1/Tier-2 PCIe LRU hit-rate, CUDA-graph & latency tests for q27fuse TS-QJL2(K6V4)."""
+from __future__ import annotations
+
+import math
+import torch
+
+from q27fuse.ts_qjl2 import HALF_B, PT, SUB_BYTES, layer_seeds, ts_qjl2_ext
+
+HD = 256
+NQ = 6
+C_LM1 = 0.7986642
+C_QJL_FAC = math.sqrt(math.pi / (2.0 * HD))
+C_V2_BND = 0.9800122
+C_V2_LO = 0.4524872
+C_V2_HI = 1.5075372
+
+C_LUT6_POS = [
+    0.0301347, 0.0906474, 0.1517278, 0.2134572, 0.2758356, 0.3390241, 0.4031860, 0.4683211,
+    0.5345899, 0.6021561, 0.6711796, 0.7418244, 0.8142497, 0.8886201, 0.9650936, 1.0439935,
+    1.1256425, 1.2103631, 1.2984774, 1.3904624, 1.4869611, 1.5887686, 1.6968458, 1.8124511,
+    1.9373240, 2.0738007, 2.2251356, 2.3962951, 2.5955165, 2.8376576, 3.1553404, 3.6474008,
+]
+C_BND6_POS = [
+    0.0603911, 0.1211876, 0.1825925, 0.2446464, 0.3074299, 0.3711051, 0.4357535, 0.5014555,
+    0.5683730, 0.6366679, 0.7065020, 0.7780371, 0.8514349, 0.9268568, 1.0045435, 1.0848180,
+    1.1680028, 1.2544203, 1.3444699, 1.4387117, 1.5378648, 1.6428072, 1.7546485, 1.8748876,
+    2.0055624, 2.1494681, 2.3107153, 2.4959058, 2.7165870, 2.9964990, 3.4013706,
+]
+C_LUT4_POS = [0.1265603, 0.3829633, 0.6491883, 0.9327221, 1.2444925, 1.6036304, 2.0503882, 2.7046037]
+C_BND4_POS = [0.2547618, 0.5160758, 0.7909552, 1.0886073, 1.4240615, 1.8270093, 2.3774959]
+
+
+def make_h256(dev: torch.device) -> torch.Tensor:
+    H = torch.ones((1, 1), dtype=torch.float32, device=dev)
+    while H.shape[0] < 256:
+        H = torch.cat([torch.cat([H, H], dim=1), torch.cat([H, -H], dim=1)], dim=0)
+    return (H / math.sqrt(256.0)).contiguous()
+
+
+def rademacher256_vec(seed: int, h: int, dev: torch.device) -> torch.Tensor:
+    signs = []
+    for lane in range(32):
+        x = (seed ^ ((h * 0x9E3779B1) & 0xFFFFFFFF) ^ ((lane * 0x85EBCA6B) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        x ^= (x >> 16)
+        x = (x * 0x7FEB352D) & 0xFFFFFFFF
+        x ^= (x >> 15)
+        x = (x * 0x846CA68B) & 0xFFFFFFFF
+        x ^= (x >> 16)
+        b8 = x & 0xFF
+        for e in range(8):
+            signs.append(-1.0 if ((b8 >> e) & 1) else 1.0)
+    return torch.tensor(signs, dtype=torch.float32, device=dev)
+
+
+def gemma_rmsnorm_rope_ref(x: torch.Tensor, w1p: torch.Tensor, pos: torch.Tensor, cs: torch.Tensor, eps: float):
+    xf = x.float()
+    inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    y = xf * inv * w1p[None, None, :]
+    c = cs[pos, :32].float()[:, None, :]
+    s = cs[pos, 32:64].float()[:, None, :]
+    y1, y2 = y[..., :32], y[..., 32:64]
+    return torch.cat([y1 * c - y2 * s, y2 * c + y1 * s, y[..., 64:]], dim=-1)
+
+
+def quant_refs(k_f32, v_f16, k_scale, v_scale, H256, s_k, s_qjl, s_v):
+    # K6 + K_qjl2
+    xk = k_f32 / k_scale
+    k_rms = torch.sqrt(xk.pow(2).mean(dim=-1, keepdim=True)).half().float()
+    inv_k = torch.where(k_rms > 1e-12, 1.0 / k_rms.clamp(min=1e-12), torch.zeros_like(k_rms))
+    yk = (xk * s_k[None, :]) @ H256
+    # K6
+    lut6 = torch.tensor(C_LUT6_POS, dtype=torch.float32, device=xk.device)
+    bnd6 = torch.tensor(C_BND6_POS, dtype=torch.float32, device=xk.device)
+    zk = yk * inv_k
+    k6_rot = torch.where(zk < 0, -lut6[torch.bucketize(zk.abs(), bnd6, right=True)], lut6[torch.bucketize(zk.abs(), bnd6, right=True)]) * k_rms
+    k6 = ((k6_rot @ H256) * s_k[None, :]) * k_scale
+    # K_lm1 + K_qjl1
+    z1 = torch.where(yk < 0, -1.0, 1.0)
+    r_rot = yk - (C_LM1 * k_rms) * z1
+    k_res_sc = (torch.sqrt(r_rot.pow(2).sum(dim=-1, keepdim=True)) * C_QJL_FAC).half().float()
+    p_rot = (r_rot * s_qjl[None, :]) @ H256
+    z_qjl = torch.where(p_rot < 0, -1.0, 1.0)
+    # Unrotate to compare directly with q @ k_qjl2^T
+    k_qjl2_rot = (C_LM1 * k_rms) * z1 + ((z_qjl @ H256) * s_qjl[None, :]) * k_res_sc
+    k_qjl2 = ((k_qjl2_rot @ H256) * s_k[None, :]) * k_scale
+
+    # V4 + V_2b
+    xv = v_f16.float() / v_scale
+    v_rms = torch.sqrt(xv.pow(2).mean(dim=-1, keepdim=True)).half().float()
+    inv_v = torch.where(v_rms > 1e-12, 1.0 / v_rms.clamp(min=1e-12), torch.zeros_like(v_rms))
+    uv = (xv * s_v[None, :]) @ H256
+    zv = uv * inv_v
+    lut4 = torch.tensor(C_LUT4_POS, dtype=torch.float32, device=xv.device)
+    bnd4 = torch.tensor(C_BND4_POS, dtype=torch.float32, device=xv.device)
+    v4_rot = torch.where(zv < 0, -lut4[torch.bucketize(zv.abs(), bnd4, right=True)], lut4[torch.bucketize(zv.abs(), bnd4, right=True)]) * v_rms
+    v4 = ((v4_rot @ H256) * s_v[None, :]) * v_scale
+
+    v2_mag = torch.where(zv.abs() >= C_V2_BND, C_V2_HI, C_V2_LO)
+    v2_rot = torch.where(zv < 0, -v2_mag, v2_mag) * v_rms
+    v2 = ((v2_rot @ H256) * s_v[None, :]) * v_scale
+    return k6, k_qjl2, v4, v2
+
+
+def run_all_tests() -> None:
+    torch.manual_seed(77)
+    dev = torch.device("cuda:0")
+    ext = ts_qjl2_ext()
+    ext.init(0)
+    H256 = make_h256(dev)
+    sk, sq, sv = layer_seeds("L3", 0)
+    s_k = rademacher256_vec(sk, 0, dev)
+    s_qjl = rademacher256_vec(sq, 0, dev)
+    s_v = rademacher256_vec(sv, 0, dev)
+
+    page = 64
+    num_blocks = 64
+    total_sub = num_blocks * (page // PT)
+    eps = 1e-6
+    scale = 1.0 / math.sqrt(HD)
+    k_scale, v_scale = 0.5, 0.5
+    sinks, recent = 32, 64
+
+    q_w1p = (1.0 + 0.1 * torch.randn(HD, device=dev, dtype=torch.float32)).contiguous()
+    k_w1p = (1.0 + 0.1 * torch.randn(HD, device=dev, dtype=torch.float32)).contiguous()
+    angles = torch.randn(4096, 32, device=dev, dtype=torch.float32)
+    cs_cache = torch.cat([torch.cos(angles), torch.sin(angles)], dim=-1).half().contiguous()
+
+    B = 2
+    seq_lens_list = [523, 419]  # ~33 pages and ~27 pages -> plenty of middle candidates!
+    total_tok = sum(seq_lens_list)
+    kv_cache = torch.zeros((num_blocks, 2, page, 1, HALF_B), dtype=torch.uint8, device=dev)
+    k_cache, v_cache = kv_cache[:, 0], kv_cache[:, 1]
+
+    n_sink, n_rec, n_cold = 32, 64, 128
+    n_tot = n_sink + n_rec + n_cold
+    host_k6v4 = ext.alloc_mapped_pinned_u8(total_sub * SUB_BYTES, 0)
+    hot_k6v4 = torch.empty((n_tot, SUB_BYTES), dtype=torch.uint8, device=dev)
+    hot_map = torch.full((total_sub,), -1, dtype=torch.int32, device=dev)
+    hot_owner = torch.full((n_tot,), -1, dtype=torch.int32, device=dev)
+    hot_sig = torch.zeros((n_tot,), dtype=torch.int64, device=dev)
+    hot_ref = torch.zeros((n_tot,), dtype=torch.int32, device=dev)
+    hot_cursors = torch.zeros((4,), dtype=torch.int32, device=dev)
+    hot_stats = torch.zeros((2,), dtype=torch.int64, device=dev)
+
+    perm_blks = torch.randperm(num_blocks, dtype=torch.int32, device=dev)
+    max_blks = (max(seq_lens_list) + page - 1) // page
+    block_table = torch.zeros((B, max_blks), dtype=torch.int32, device=dev)
+    slot_list, pos_list, tsl_list = [], [], []
+    cur_b = 0
+    for b, sl in enumerate(seq_lens_list):
+        nb = (sl + page - 1) // page
+        blks = perm_blks[cur_b : cur_b + nb]
+        cur_b += nb
+        block_table[b, :nb] = blks
+        for p in range(sl):
+            slot_list.append(int(blks[p // page].item()) * page + (p % page))
+            pos_list.append(p)
+            tsl_list.append(sl)
+
+    slots = torch.tensor(slot_list, dtype=torch.int64, device=dev)
+    pos = torch.tensor(pos_list, dtype=torch.int64, device=dev)
+    tsl = torch.tensor(tsl_list, dtype=torch.int32, device=dev)
+    qkv = (0.4 * torch.randn(total_tok, 3584, device=dev, dtype=torch.float16)).contiguous()
+    qkv[:, 3072 + 5] *= 6.0
+    qkv[:, 3328 + 11] *= 7.0
+
+    q_out = torch.empty((total_tok, NQ, HD), dtype=torch.float16, device=dev)
+    k_out = torch.empty((total_tok, 1, HD), dtype=torch.float16, device=dev)
+    v_out = torch.empty((total_tok, 1, HD), dtype=torch.float16, device=dev)
+
+    ext.ts_qjl2_prep_write(
+        qkv, pos, q_w1p, k_w1p, cs_cache, slots, k_cache, v_cache, q_out,
+        k_out, v_out, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig, hot_ref, hot_cursors, tsl,
+        sinks, recent, n_sink, n_rec, eps, k_scale, v_scale, sk, sq, sv,
+    )
+
+    k_raw = qkv[:, 3072:3328].view(total_tok, 1, HD)
+    v_raw = qkv[:, 3328:3584].view(total_tok, 1, HD)
+    k_ref_f32 = gemma_rmsnorm_rope_ref(k_raw, k_w1p, pos, cs_cache, eps).squeeze(1)
+    k6_ref, k_qjl2_ref, v4_ref, v2_ref = quant_refs(k_ref_f32, v_raw.squeeze(1), k_scale, v_scale, H256, s_k, s_qjl, s_v)
+
+    # 1. Verify Route B2 ts_qjl2_gather_dequant (reads both hot_k6v4 and mapped host_k6v4!)
+    seq_t = torch.tensor(seq_lens_list, dtype=torch.int32, device=dev)
+    cu_t = torch.tensor([0, seq_lens_list[0], total_tok], dtype=torch.int32, device=dev)
+    gk = torch.empty((total_tok, 1, HD), dtype=torch.float16, device=dev)
+    gv = torch.empty((total_tok, 1, HD), dtype=torch.float16, device=dev)
+    ext.ts_qjl2_gather_dequant(
+        k_cache, v_cache, host_k6v4, hot_k6v4, hot_map, hot_sig,
+        block_table, seq_t, cu_t, gk, gv, k_scale, v_scale, sk, sv,
+    )
+    gk_err = (gk.squeeze(1).float() - k6_ref).abs().max().item()
+    gv_err = (gv.squeeze(1).float() - v4_ref).abs().max().item()
+    assert gk_err < 1.5e-2, f"gather K err={gk_err}"
+    assert gv_err < 1.5e-2, f"gather V err={gv_err}"
+    print(f"  PASS Q27 TS-QJL2 gather_dequant (hot+mapped-host K6V4): gk={gk_err:.4f}, gv={gv_err:.4f}")
+
+    # 2. Verify Stage-1 + Stage-1.5 + Stage-2 across top_frac in {0.125, 0.25}, Q in {1, 2, 5, 6}, S in {1, 8}, gate & LSE!
+    max_pages = 256
+    p_sc = torch.empty((B, max_pages), dtype=torch.float32, device=dev)
+    p_sl = torch.empty((B, max_pages), dtype=torch.int32, device=dev)
+    p_mp = torch.empty((B, max_pages), dtype=torch.int32, device=dev)
+
+    for top_frac in (0.125, 0.25):
+        max_o_err = 0.0
+        max_lse_err = 0.0
+        for Q in (1, 2, 5, 6):
+            for S in (1, 8):
+                for with_gate in (False, True):
+                    q_test = (0.4 * torch.randn(B * Q, NQ, HD, device=dev, dtype=torch.float16)).contiguous()
+                    gate_qkv = (0.5 * torch.randn(B * Q, 3584, device=dev, dtype=torch.float16)).contiguous() if with_gate else None
+                    per_row_lens = [sl - (Q - 1 - qi) for sl in seq_lens_list for qi in range(Q)]
+                    lens_t = torch.tensor(per_row_lens, dtype=torch.int32, device=dev)
+                    out_t = torch.empty_like(q_test)
+                    lse_t = torch.empty((B * Q, NQ), dtype=torch.float32, device=dev)
+                    n_po, n_pml = ext.ts_qjl2_workspace(B, S, Q)
+                    po = torch.empty((max(16, n_po),), dtype=torch.float32, device=dev)
+                    pml = torch.empty((max(16, n_pml),), dtype=torch.float32, device=dev)
+
+                    ext.attn_ts_qjl2_mq(
+                        q_test, k_cache, v_cache, block_table, lens_t, out_t, po, pml,
+                        p_sc, p_sl, p_mp, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+                        hot_ref, hot_cursors, hot_stats,
+                        scale, k_scale, v_scale, Q, S, 1,
+                        sinks, recent, top_frac, n_sink, n_rec, n_cold, sk, sq, sv,
+                        gate_qkv, lse_t,
+                    )
+
+                    # Verify exact hybrid output matching the GPU-selected page_slot mask!
+                    ps_cpu = p_sl.cpu()
+                    off_b = [0, seq_lens_list[0]]
+                    for b, sl in enumerate(seq_lens_list):
+                        n_pg = (sl + PT - 1) // PT
+                        sel_mask = (ps_cpu[b, :n_pg] >= 0).to(dev)
+                        # Verify expected selected page count!
+                        p_sink = sinks // PT
+                        p_rec = max(p_sink, (sl - recent) // PT)
+                        n_cand = max(0, p_rec - p_sink)
+                        exp_mid = max(1, math.ceil(top_frac * n_cand)) if n_cand > 0 else 0
+                        got_mid = int(sel_mask[p_sink:p_rec].sum().item())
+                        assert got_mid == exp_mid, f"Selected mid pages mismatch: got {got_mid} vs exp {exp_mid}"
+                        assert bool(sel_mask[:p_sink].all().item()), "Sinks not selected!"
+                        assert bool(sel_mask[p_rec:].all().item()), "Recent not selected!"
+
+                        tok_sel = sel_mask.repeat_interleave(PT)[:sl]
+                        kb = torch.where(tok_sel[:, None], k6_ref[off_b[b]:off_b[b]+sl], k_qjl2_ref[off_b[b]:off_b[b]+sl])
+                        vb = torch.where(tok_sel[:, None], v4_ref[off_b[b]:off_b[b]+sl], v2_ref[off_b[b]:off_b[b]+sl])
+                        for qi in range(Q):
+                            L = per_row_lens[b * Q + qi]
+                            qrow = q_test[b * Q + qi].float()
+                            logits = (qrow @ kb[:L].T) * scale
+                            lse = torch.logsumexp(logits, dim=-1)
+                            o = torch.softmax(logits, dim=-1) @ vb[:L]
+                            if with_gate:
+                                g = gate_qkv[b * Q + qi, :3072].view(NQ, 2, HD)[:, 1, :].float()
+                                o = o * torch.sigmoid(g)
+                            max_o_err = max(max_o_err, (out_t[b * Q + qi].float() - o).abs().max().item())
+                            max_lse_err = max(max_lse_err, (lse_t[b * Q + qi] - lse).abs().max().item())
+                    assert max_o_err < 2e-2, f"TS O err={max_o_err} (tf={top_frac}, Q={Q}, S={S}, gate={with_gate})"
+                    assert max_lse_err < 2e-2, f"TS LSE err={max_lse_err} (tf={top_frac}, Q={Q}, S={S})"
+        print(f"  PASS Q27 TS-QJL2 (top_frac={top_frac:.3f}): exact top-k count, Q=1/2/5/6, S=1/8, max_O={max_o_err:.4f}, max_LSE={max_lse_err:.4f}")
+
+    # 3. Verify Tier-1 GPU Hot-Page LRU Hit Rate on repeated decode step (must be 100% hits, 0 PCIe misses!)
+    hot_stats.zero_()
+    ext.attn_ts_qjl2_mq(
+        q_test, k_cache, v_cache, block_table, lens_t, out_t, po, pml,
+        p_sc, p_sl, p_mp, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+        hot_ref, hot_cursors, hot_stats,
+        scale, k_scale, v_scale, Q, 8, 1,
+        sinks, recent, 0.125, n_sink, n_rec, n_cold, sk, sq, sv, gate_qkv, None,
+    )
+    torch.cuda.synchronize()
+    hits, misses = hot_stats.tolist()
+    assert hits > 0 and misses == 0, f"Expected 100% GPU hot-cache hits on repeat step, got hits={hits}, misses={misses}"
+    print(f"  PASS Q27 TS-QJL2 Tier-1 GPU Hot-Cache reuse: hits={hits}, misses={misses} (100.0% hit rate!)")
+
+    # 4. Verify FULL CUDA Graph capture & replay bitwise identical!
+    out_eager = torch.empty_like(q_test)
+    out_graph = torch.empty_like(q_test)
+    ext.attn_ts_qjl2_mq(
+        q_test, k_cache, v_cache, block_table, lens_t, out_eager, po, pml,
+        p_sc, p_sl, p_mp, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+        hot_ref, hot_cursors, None,
+        scale, k_scale, v_scale, Q, 8, 1,
+        sinks, recent, 0.125, n_sink, n_rec, n_cold, sk, sq, sv, gate_qkv, None,
+    )
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        ext.attn_ts_qjl2_mq(
+            q_test, k_cache, v_cache, block_table, lens_t, out_graph, po, pml,
+            p_sc, p_sl, p_mp, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+            hot_ref, hot_cursors, None,
+            scale, k_scale, v_scale, Q, 8, 1,
+            sinks, recent, 0.125, n_sink, n_rec, n_cold, sk, sq, sv, gate_qkv, None,
+        )
+    out_graph.zero_()
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_eager, out_graph), "CUDA graph replay mismatch!"
+    print("  PASS Q27 TS-QJL2 FULL CUDA Graph capture & replay bitwise identical!")
+
+    # 5. Kernel microbench at L=8192 (warm GPU hot cache vs cold miss!)
+    print("\n--- Q27 TS-QJL2(K6V4) Kernel Microbench (L=8192, top_frac=0.125, warm hot-cache) ---")
+    L_mb, page_mb = 8192, 512
+    for B_mb in (1, 8, 16):
+        n_blks = B_mb * (L_mb // page_mb)
+        t_sub = n_blks * (page_mb // PT)
+        kv_mb = torch.randint(0, 256, (n_blks, 2, page_mb, 1, HALF_B), dtype=torch.uint8, device=dev)
+        # Write clean finite FP16 scales into Region 3 meta (offset 128*page_mb, 16B/tok) so scores have no NaNs!
+        kv_flat = kv_mb.view(n_blks, 2 * page_mb * HALF_B)
+        valid_meta = torch.tensor([1.0, 0.25, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float16, device=dev).view(torch.uint8)
+        kv_flat[:, page_mb * 128 : page_mb * 144] = valid_meta.view(1, 1, 16).expand(n_blks, page_mb, 16).reshape(n_blks, page_mb * 16)
+        kc_mb, vc_mb = kv_mb[:, 0], kv_mb[:, 1]
+        bt_mb = torch.arange(n_blks, dtype=torch.int32, device=dev).view(B_mb, L_mb // page_mb)
+        hk_mb = ext.alloc_mapped_pinned_u8(t_sub * SUB_BYTES, 0)
+        hk_mb.zero_()
+        n_h = max(2048, B_mb * 128)
+        gk_mb = torch.empty((n_h, SUB_BYTES), dtype=torch.uint8, device=dev)
+        hm_mb = torch.full((t_sub,), -1, dtype=torch.int32, device=dev)
+        ho_mb = torch.full((n_h,), -1, dtype=torch.int32, device=dev)
+        hs_mb = torch.zeros((n_h,), dtype=torch.int64, device=dev)
+        hr_mb = torch.zeros((n_h,), dtype=torch.int32, device=dev)
+        hc_mb = torch.zeros((4,), dtype=torch.int32, device=dev)
+        hst_mb = torch.zeros((2,), dtype=torch.int64, device=dev)
+        psc_mb = torch.empty((B_mb, 1024), dtype=torch.float32, device=dev)
+        psl_mb = torch.empty((B_mb, 1024), dtype=torch.int32, device=dev)
+        pmp_mb = torch.empty((B_mb, 1024), dtype=torch.int32, device=dev)
+        for Q_mb in (1, 5):
+            q_mb = torch.randn(B_mb * Q_mb, NQ, HD, dtype=torch.float16, device=dev)
+            o_mb = torch.empty_like(q_mb)
+            lens_mb = torch.full((B_mb * Q_mb,), L_mb, dtype=torch.int32, device=dev)
+            S_mb = max(1, min(128, (320 if Q_mb <= 2 else 160) // B_mb))
+            n_po, n_pml = ext.ts_qjl2_workspace(B_mb, S_mb, Q_mb)
+            po_mb = torch.empty((max(16, n_po),), dtype=torch.float32, device=dev)
+            pml_mb = torch.empty((max(16, n_pml),), dtype=torch.float32, device=dev)
+            for _ in range(5):
+                ext.attn_ts_qjl2_mq(
+                    q_mb, kc_mb, vc_mb, bt_mb, lens_mb, o_mb, po_mb, pml_mb,
+                    psc_mb, psl_mb, pmp_mb, hk_mb, gk_mb, hm_mb, ho_mb, hs_mb, hr_mb, hc_mb, None,
+                    scale, 1.0, 1.0, Q_mb, S_mb, 1, 64, 256, 0.125, 128, 512, n_h - 640, sk, sq, sv, None, None,
+                )
+            hst_mb.zero_()
+            torch.cuda.synchronize()
+            s_ev, e_ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            s_ev.record()
+            for _ in range(40):
+                ext.attn_ts_qjl2_mq(
+                    q_mb, kc_mb, vc_mb, bt_mb, lens_mb, o_mb, po_mb, pml_mb,
+                    psc_mb, psl_mb, pmp_mb, hk_mb, gk_mb, hm_mb, ho_mb, hs_mb, hr_mb, hc_mb, hst_mb,
+                    scale, 1.0, 1.0, Q_mb, S_mb, 1, 64, 256, 0.125, 128, 512, n_h - 640, sk, sq, sv, None, None,
+                )
+            e_ev.record()
+            torch.cuda.synchronize()
+            us = s_ev.elapsed_time(e_ev) * 1000.0 / 40.0
+            hh, mm = hst_mb.tolist()
+            hr = 100.0 * hh / max(1, hh + mm)
+            print(f"  TS-QJL2 B={B_mb:2d} Q={Q_mb} S={S_mb:3d} L={L_mb}: {us:6.1f} us  (hot_hit={hr:.1f}%, miss={mm})")
+
+
+if __name__ == "__main__":
+    run_all_tests()

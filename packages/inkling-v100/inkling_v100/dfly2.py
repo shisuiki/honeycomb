@@ -5,7 +5,7 @@ Zero draft KV cache, zero draft conv state, zero draft prefill:
   - Stage A: MTPFusion (anchor normalized embedding + target final normed hidden) + mask_embedding
   - Stage B: 3 parallel backbone layers (block_size=8) sharing target epilogue KV caches:
       Layer 0 (local SWA-1024)  -> target L20
-      Layer 1 (global + tau)    -> target L23 (Exact FP16/FP8 KV OR zero-retrain GLA-g4 r=256!)
+      Layer 1 (global + tau)    -> target L23 (Exact FP16/FP8 KV, K8V4, TurboQuant K6V4, or TS-QJL2)
       Layer 2 (local SWA-1024)  -> target L22
   - Stage C: Sequential AttentiveCorrection (slots 0..K_active, K_active <= 7) reading ONLY
       target L22 SWA-1024 KV (O(1) bandwidth at any context length) + causal block_sink-gated
@@ -40,11 +40,23 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
-from .ops.attn_rel_gla_cuda import dfly2_gla_ctx_attn_cuda, gla_lat_dim, gla_pack_q_cuda
 from .ops.attn_rel_k8v4_cuda import (
     dfly2_k8v4_ctx_attn_cuda,
     ensure_exact_pool as ensure_k8v4_exact_pool,
     load_attn_rel_k8v4_ext,
+)
+from .ops.attn_rel_k6v4_cuda import (
+    dfly2_k6v4_ctx_attn_cuda,
+    ensure_exact_pool as ensure_k6v4_exact_pool,
+    get_pass_seeds as get_k6v4_pass_seeds,
+    load_attn_rel_k6v4_ext,
+)
+from .ops.attn_rel_ts_qjl2_cuda import (
+    dfly2_ts_qjl2_ctx_attn_cuda,
+    ensure_ts_pool,
+    get_pass_seeds as get_ts_pass_seeds,
+    get_ts_stage_ws,
+    load_attn_rel_ts_qjl2_ext,
 )
 from .ops.dfly2_ops_cuda import (
     empty_f32,
@@ -662,7 +674,6 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         dev = self.device
         B = self.max_num_reqs
         N8 = B * BLK
-        has_gla = any(bool(getattr(m, "use_gla", False)) for m in self.target_attn_mods)
         assert self._head_info is not None
         lm_head = self._head_info[0]
         lm_shard = (
@@ -707,22 +718,15 @@ class Inkling2DFly2Speculator(BaseSpeculator):
             "h_corr_c": torch.empty(B, H_DIM, dtype=torch.float16, device=dev),
             "logits_c": torch.empty(B, lm_shard, dtype=torch.float32, device=dev),
         }
-        gla_ld = gla_lat_dim() if has_gla else 256
-        if has_gla:
-            bufs["q_pack_b"] = torch.empty(2 * N8 * 3 * HD, dtype=torch.float16, device=dev)
-            bufs["q_lat_b"] = torch.empty(2 * N8 * 3 * gla_ld, dtype=torch.float16, device=dev)
-            bufs["o_lat_b"] = torch.empty(2 * N8 * 3 * gla_ld, dtype=torch.float16, device=dev)
-            bufs["v_out_b"] = torch.empty(2 * N8 * 3 * HD, dtype=torch.float16, device=dev)
 
         self._bufs = bufs
-        preallocate_dfly2_workspace(slots=max(32768, N8 * HQ_L * 10), head_dim=gla_ld if has_gla else HD, device=dev)
+        preallocate_dfly2_workspace(slots=max(32768, N8 * HQ_L * 10), head_dim=HD, device=dev)
         if self.tp_rank == 0:
             mb = sum(t.numel() * t.element_size() for t in bufs.values()) / 1e6
             log.info(
-                "inkling_v100.dfly2: preallocated %.1f MB scratch buffers (max_num_reqs=%d, gla=%s)",
+                "inkling_v100.dfly2: preallocated %.1f MB scratch buffers (max_num_reqs=%d)",
                 mb,
                 B,
-                has_gla,
             )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode, capture_context=None) -> None:
@@ -755,11 +759,9 @@ class Inkling2DFly2Speculator(BaseSpeculator):
     def _ensure_ready(self) -> None:
         if self._kv_ready:
             return
-        has_gla = any(bool(getattr(m, "use_gla", False)) for m in self.target_attn_mods)
-        gla_ld = gla_lat_dim() if has_gla else HD
         preallocate_dfly2_workspace(
             slots=max(32768, self.max_num_reqs * BLK * HQ_L * 10),
-            head_dim=gla_ld if has_gla else HD,
+            head_dim=HD,
             device=self.device,
         )
         if self._use_fp8 or self._stage_c_fp8:
@@ -770,6 +772,23 @@ class Inkling2DFly2Speculator(BaseSpeculator):
                 if getattr(m, "use_k8v4", False) and m.kv_cache.numel() > 0:
                     kc, _ = m._split_kv_cache(m.kv_cache)
                     ensure_k8v4_exact_pool(m, 0, kc, self.max_num_reqs)
+        if any(bool(getattr(m, "use_k6v4", False)) for m in self.target_attn_mods):
+            load_attn_rel_k6v4_ext()
+            for m in self.target_attn_mods:
+                if getattr(m, "use_k6v4", False):
+                    get_k6v4_pass_seeds(m, 0)
+                    if m.kv_cache.numel() > 0:
+                        kc, _ = m._split_kv_cache(m.kv_cache)
+                        ensure_k6v4_exact_pool(m, 0, kc, self.max_num_reqs)
+        if any(bool(getattr(m, "use_ts_qjl2", False)) for m in self.target_attn_mods):
+            load_attn_rel_ts_qjl2_ext()
+            get_ts_stage_ws(self.device)
+            for m in self.target_attn_mods:
+                if getattr(m, "use_ts_qjl2", False):
+                    get_ts_pass_seeds(m, 0)
+                    if m.kv_cache.numel() > 0:
+                        kc, _ = m._split_kv_cache(m.kv_cache)
+                        ensure_ts_pool(m, 0, kc, self.max_num_reqs)
         self._kv_ready = True
 
     def _run_target_kv_attn(
@@ -787,7 +806,6 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         ext = load_dfly2_ops_ext()
         m = self.target_attn_mods[li_idx]
         is_local = bool(m.is_local)
-        is_gla = bool(getattr(m, "use_gla", False))
 
         if skip_attn or m.kv_cache.numel() == 0:
             out.zero_()
@@ -804,38 +822,13 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         ctx_len = self._bufs["ctx_len"][:B]
         anchor_pos = self._bufs["anchor_pos"][:B]
 
-        gla_ld = int(getattr(m, "_gla_lat_dim", 256)) if is_gla else HD
-        splits = plan_dfly2_splits(is_local, B, Q, is_gla=is_gla)
+        splits = plan_dfly2_splits(is_local, B, Q)
         if splits > 1:
             o_part, ml_part = preallocate_dfly2_workspace(
-                slots=B * Q * HQ_L * splits, head_dim=gla_ld if is_gla else HD, device=self.device
+                slots=B * Q * HQ_L * splits, head_dim=HD, device=self.device
             )
         else:
             o_part = ml_part = empty_f32(self.device)
-
-        if is_gla:
-            assert Q == BLK and lse_out is not None
-            _, u_k_t, u_v = m._gla_projs[0]
-            N8 = B * BLK
-            q_pack = self._bufs["q_pack_b"][: 2 * N8 * 3 * HD].view(2, N8, 3, HD)
-            q_lat = self._bufs["q_lat_b"][: 2 * N8 * 3 * gla_ld].view(2, N8, 3, gla_ld)
-            o_lat = self._bufs["o_lat_b"][: 2 * N8 * 3 * gla_ld].view(2, N8, 3, gla_ld)
-            v_out = self._bufs["v_out_b"][: 2 * N8 * 3 * HD].view(2, N8, 3, HD)
-            gla_pack_q_cuda(q, q_pack)
-            torch.bmm(q_pack.view(2, 3 * N8, HD), u_k_t, out=q_lat.view(2, 3 * N8, gla_ld))
-            if gla_ld == 256:
-                ext.dfly2_gla_ctx_attn_forward(
-                    q_lat, key_cache, value_cache, rel_all, o_lat, lse_out,
-                    bt, ctx_len, anchor_pos, o_part, ml_part, SCALE, splits,
-                )
-            else:
-                dfly2_gla_ctx_attn_cuda(
-                    q_lat, key_cache, value_cache, rel_all, o_lat, lse_out,
-                    bt, ctx_len, anchor_pos, o_part, ml_part, SCALE, splits,
-                )
-            torch.bmm(o_lat.view(2, 3 * N8, gla_ld), u_v, out=v_out.view(2, 3 * N8, HD))
-            out.view(N8, 2, 3, HD).copy_(v_out.permute(1, 0, 2, 3))
-            return
 
         if getattr(m, "use_k8v4", False):
             pool = ensure_k8v4_exact_pool(m, 0, key_cache, self.max_num_reqs)
@@ -856,6 +849,60 @@ class Inkling2DFly2Speculator(BaseSpeculator):
                 softmax_scale=SCALE,
                 num_splits=splits,
                 use_h32=bool(m._k8v4_h32),
+                pool=pool,
+            )
+            return
+
+        if getattr(m, "use_ts_qjl2", False):
+            pool = ensure_ts_pool(m, 0, key_cache, self.max_num_reqs)
+            seed_k, seed_qjl, seed_v = get_ts_pass_seeds(m, 0)
+            dfly2_ts_qjl2_ctx_attn_cuda(
+                q,
+                key_cache,
+                value_cache,
+                rel_all,
+                out,
+                lse_out,
+                bt,
+                ctx_len,
+                anchor_pos,
+                o_part,
+                ml_part,
+                Q=Q,
+                slot_fixed=slot_fixed,
+                softmax_scale=SCALE,
+                num_splits=splits,
+                pool=pool,
+                seed_k=seed_k,
+                seed_qjl=seed_qjl,
+                seed_v=seed_v,
+                ts_sinks=int(m._ts_sinks),
+                ts_recent=int(m._ts_recent),
+                top_frac=float(m._ts_top_frac),
+            )
+            return
+
+        if getattr(m, "use_k6v4", False):
+            pool = ensure_k6v4_exact_pool(m, 0, key_cache, self.max_num_reqs)
+            seed_k, seed_v = get_k6v4_pass_seeds(m, 0)
+            dfly2_k6v4_ctx_attn_cuda(
+                q,
+                key_cache,
+                value_cache,
+                rel_all,
+                out,
+                lse_out,
+                bt,
+                ctx_len,
+                anchor_pos,
+                o_part,
+                ml_part,
+                Q=Q,
+                slot_fixed=slot_fixed,
+                softmax_scale=SCALE,
+                num_splits=splits,
+                seed_k=seed_k,
+                seed_v=seed_v,
                 pool=pool,
             )
             return

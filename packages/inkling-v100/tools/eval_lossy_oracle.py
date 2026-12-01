@@ -9,9 +9,6 @@ Evaluates on 1x V100-16GB from a read-only Inkling-2-Mini checkpoint:
   2. LoopCD-Hidden (arXiv:2610.02185v1 Sec 3.1):
      - Full depth R=3 with omega in {0.15, 0.30}
      - Reduced depth R=2 (-25% target compute) with omega in {0.0, 0.25, 0.50, 0.75, 1.0}
-  3. Post-Prologue TP4-Native GLA-g4 on the 8 global logical visits (L5, L11x3, L17x3, L23):
-     - Fit Q/O-weighted & plain SVD on STRICTLY DISJOINT calibration texts (~1,000 tokens)
-     - Evaluate r=256 (2.0x global KV, G: 3->6) and r=192 (2.67x global KV) with FP8 latent KV
 """
 
 from __future__ import annotations
@@ -38,64 +35,6 @@ from eval_fp8_oracle import (
     rms_norm_f32,
     static_sconv_f32,
 )
-
-# Strictly disjoint calibration corpus for post-prologue GLA-g4 SVD (zero overlap with PROMPTS)
-CALIB_TEXTS = [
-    (
-        "Implement a lock-free single-producer single-consumer ring buffer in C++17 using "
-        "std::atomic acquire-release memory ordering, cache-line padding to prevent false sharing, "
-        "and power-of-two capacity masking:\n\n```cpp\n#include <atomic>\n#include <cstddef>\n"
-        "#include <array>\n\ntemplate <typename T, std::size_t N>\nclass SpscRing {\n"
-        "  static_assert((N & (N - 1)) == 0, \"N must be power of two\");\n"
-        "  alignas(64) std::atomic<std::size_t> head_{0};\n"
-        "  alignas(64) std::atomic<std::size_t> tail_{0};\n"
-        "  std::array<T, N> buf_;\npublic:\n  bool push(const T& v) {\n"
-        "    auto h = head_.load(std::memory_order_relaxed);\n"
-        "    auto next = (h + 1) & (N - 1);\n"
-        "    if (next == tail_.load(std::memory_order_acquire)) return false;\n"
-        "    buf_[h] = v;\n    head_.store(next, std::memory_order_release);\n"
-        "    return true;\n  }\n};\n```\n"
-    ),
-    (
-        "Let A be a real symmetric positive definite n x n matrix and consider the Krylov "
-        "subspace K_m(A, r_0) = span{r_0, A r_0, ..., A^{m-1} r_0}. By the optimality property "
-        "of conjugate gradients, the m-th iterate x_m minimizes the A-norm of the error "
-        "||x_m - x*||_A over x_0 + K_m(A, r_0). Expressing e_m = p_m(A) e_0 where p_m is a "
-        "polynomial of degree at most m with p_m(0) = 1, we apply Chebyshev polynomials shifted "
-        "to [lambda_min, lambda_max] to obtain the classic condition-number convergence rate "
-        "2 * ((sqrt(kappa) - 1) / (sqrt(kappa) + 1))^m.\n"
-    ),
-    (
-        "{\"service\": \"telemetry-ingest\", \"version\": \"2.4.1\", \"storage\": {\"engine\": "
-        "\"clickhouse\", \"retention_days\": 90, \"compression\": \"zstd\", \"partitions\": "
-        "[\"region\", \"day\"]}, \"limits\": {\"max_batch_bytes\": 4194304, \"rate_per_sec\": "
-        "25000, \"retry_backoff_ms\": [100, 250, 1000, 5000]}, \"alerts\": [{\"name\": "
-        "\"high_lag\", \"threshold_s\": 30, \"severity\": \"critical\"}]}\n"
-    ),
-    (
-        "In deep-sea hydrothermal vent ecosystems, chemosynthetic bacteria oxidize hydrogen "
-        "sulfide and methane emanating from basaltic fissures along mid-ocean ridges to fix "
-        "inorganic carbon without sunlight. Giant tube worms such as Riftia pachyptila lack "
-        "digestive tracts entirely, housing dense endosymbiont colonies inside a specialized "
-        "trophosome supplied with dissolved gases via extracellular hemoglobins capable of "
-        "reversibly binding both oxygen and sulfide simultaneously.\n"
-    ),
-    (
-        "def dijkstra(graph, source):\n    import heapq\n    dist = {source: 0.0}\n"
-        "    pq = [(0.0, source)]\n    while pq:\n        d, u = heapq.heappop(pq)\n"
-        "        if d > dist.get(u, float('inf')):\n            continue\n"
-        "        for v, w in graph.get(u, []):\n            nd = d + w\n"
-        "            if nd < dist.get(v, float('inf')):\n                dist[v] = nd\n"
-        "                heapq.heappush(pq, (nd, v))\n    return dist\n"
-    ),
-    (
-        "Historical monetary systems transitioned from bimetallic commodity standards to "
-        "fiat regimes governed by central bank balance-sheet operations. When short-term "
-        "nominal interest rates reach the effective lower bound, policymakers rely on forward "
-        "guidance and large-scale asset purchases to compress term premia across longer "
-        "maturities and anchor inflation expectations near target.\n"
-    ),
-]
 
 
 def eval_metrics(logits_ref: list[torch.Tensor], logits_test: list[torch.Tensor], ids_list: list[torch.Tensor]) -> dict:
@@ -143,11 +82,8 @@ def run_inkling_variant(
     last_loop_kv_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] | None = None,
     last_loop_kv_layers: set[int] | None = None,
     record_pass2_kv: bool = False,
-    record_global_gla_stats: dict | None = None,
-    gla_projs: dict[tuple[int, int], list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] | None = None,
-    gla_fp8_latent: bool = True,
 ) -> tuple[list[torch.Tensor], dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]]]:
-    """Flexible 48-visit Inkling-2-Mini forward supporting ELR Last-Loop KV, LoopCD-Hidden, and GLA-g4."""
+    """Flexible 48-visit Inkling-2-Mini forward supporting ELR Last-Loop KV and LoopCD-Hidden."""
     H = cfg["hidden_size"]
     num_layers = cfg["num_hidden_layers"]
     local_ids = set(cfg["local_layer_ids"])
@@ -301,24 +237,6 @@ def run_inkling_variant(
                         ws.get(f"model.llm.layers.{ni}.v_input_norm.weight"),
                     ], dim=0)
 
-        # Record W_O metric for global GLA-g4 Q/O-weighted SVD
-        if record_global_gla_stats is not None and not is_local:
-            key_v = (i, pass_idx)
-            if key_v not in record_global_gla_stats:
-                # wo: [H, n_heads * hd] -> reshape [H, 4, 6, hd] -> per TP4 group g in 0..3,
-                # two KV heads: h0 gets Q heads 0..2, h1 gets Q heads 3..5
-                wo_f = wo.float().view(H, 4, 2, 3, hd)
-                mv_list = []
-                for g in range(4):
-                    m0 = torch.einsum("rqd,rqe->de", wo_f[:, g, 0], wo_f[:, g, 0]).double().cpu()
-                    m1 = torch.einsum("rqd,rqe->de", wo_f[:, g, 1], wo_f[:, g, 1]).double().cpu()
-                    mv_list.append((m0, m1))
-                record_global_gla_stats[key_v] = {
-                    "kv_list": [[] for _ in range(4)],
-                    "cq_sum": [[torch.zeros(hd, hd, dtype=torch.float64), torch.zeros(hd, hd, dtype=torch.float64)] for _ in range(4)],
-                    "mv": mv_list,
-                }
-
         pre_mlp = []
         active_experts: set[int] = set()
         for st in states:
@@ -413,38 +331,7 @@ def run_inkling_variant(
             k_c = l2_clip_f32(k.view(T, n_kv, hd), qk_clip, eps)
             v_c = rms_norm_f32(v.view(T, n_kv, hd), None, eps)
 
-            # Collect calibration tensors for post-prologue GLA-g4 SVD (before FP8 KV)
-            if record_global_gla_stats is not None and not is_local:
-                rec = record_global_gla_stats[(i, pass_idx)]
-                q_g = q_c.view(T, 4, 2, 3, hd)
-                for g in range(4):
-                    kv_g = torch.cat([k_c[:, 2 * g], k_c[:, 2 * g + 1], v_c[:, 2 * g], v_c[:, 2 * g + 1]], dim=-1)
-                    rec["kv_list"][g].append(kv_g.double().cpu())
-                    for sub in range(2):
-                        qs = q_g[:, g, sub].reshape(-1, hd).double()
-                        rec["cq_sum"][g][sub] += (qs.t() @ qs).cpu()
-
-            # Apply post-prologue GLA-g4 projection (exact mathematical equivalent of absorbed GLA!)
-            if gla_projs is not None and not is_local and (i, pass_idx) in gla_projs:
-                projs_g = gla_projs[(i, pass_idx)]
-                k_new = torch.empty_like(k_c)
-                v_new = torch.empty_like(v_c)
-                for g in range(4):
-                    w_down, w_up, lat_scale = projs_g[g]
-                    kv_g = torch.cat([k_c[:, 2 * g], k_c[:, 2 * g + 1], v_c[:, 2 * g], v_c[:, 2 * g + 1]], dim=-1)
-                    lat = kv_g @ w_down  # [T, r]
-                    if gla_fp8_latent:
-                        # Per-group static scale so FP8 E4M3FN uses full dynamic range without saturation
-                        lat_q = (lat / lat_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * lat_scale
-                    else:
-                        lat_q = lat.half().float() if fp16_compute else lat
-                    rec_kv = lat_q @ w_up  # [T, 512]
-                    k_new[:, 2 * g] = rec_kv[:, 0:hd]
-                    k_new[:, 2 * g + 1] = rec_kv[:, hd : 2 * hd]
-                    v_new[:, 2 * g] = rec_kv[:, 2 * hd : 3 * hd]
-                    v_new[:, 2 * g + 1] = rec_kv[:, 3 * hd : 4 * hd]
-                k_c, v_c = k_new, v_new
-            elif fp8_kv:
+            if fp8_kv:
                 k_c = k_c.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
                 v_c = v_c.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
             elif fp16_compute:
@@ -617,63 +504,6 @@ def run_inkling_variant(
     return logits_out, recorded_pass2
 
 
-def fit_post_prologue_gla(
-    stats: dict, rank: int, qo_weighted: bool = True
-) -> tuple[dict[tuple[int, int], list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]], float]:
-    """Fit post-prologue TP4-native GLA-g4 (512 -> rank -> 512) per global visit & GPU group."""
-    projs = {}
-    tail_energies = []
-    hd = 128
-    for key_v, rec in stats.items():
-        g_list = []
-        for g in range(4):
-            X = torch.cat(rec["kv_list"][g], dim=0)  # [N_tok, 512] float64
-            # Build block-diagonal metric M = diag(M_K0, M_K1, M_V0, M_V1)
-            if qo_weighted:
-                blocks_m = []
-                blocks_inv = []
-                for sub in range(2):
-                    cq = rec["cq_sum"][g][sub]
-                    cq = 0.5 * (cq + cq.t())
-                    tr_c = float(torch.trace(cq).item()) / hd
-                    cq = cq / max(tr_c, 1e-12) + 1e-5 * torch.eye(hd, dtype=torch.float64)
-                    L = torch.linalg.cholesky(cq)  # cq = L L^T -> metric M = L^T
-                    blocks_m.append(L.t())
-                    blocks_inv.append(torch.linalg.inv(L.t()))
-                for sub in range(2):
-                    mv = rec["mv"][g][sub]
-                    mv = 0.5 * (mv + mv.t())
-                    tr_m = float(torch.trace(mv).item()) / hd
-                    mv = mv / max(tr_m, 1e-12) + 1e-5 * torch.eye(hd, dtype=torch.float64)
-                    L = torch.linalg.cholesky(mv)
-                    blocks_m.append(L.t())
-                    blocks_inv.append(torch.linalg.inv(L.t()))
-                M = torch.block_diag(*blocks_m)  # [512, 512]
-                Minv = torch.block_diag(*blocks_inv)
-                Xm = X @ M.t()  # weighted data: ||X M^T - Xhat M^T||_F
-                _, S, Vh = torch.linalg.svd(Xm, full_matrices=False)
-                Vr = Vh[:rank]  # [r, 512]
-                tail_e = float((S[rank:].square().sum() / S.square().sum()).item())
-                tail_energies.append(tail_e)
-                # Map back: Xhat = X (M^T Vr^T) (Vr M^-T)
-                w_down = (M.t() @ Vr.t()).float().to(DEVICE)  # [512, r]
-                w_up = (Vr @ Minv.t()).float().to(DEVICE)  # [r, 512]
-            else:
-                _, S, Vh = torch.linalg.svd(X, full_matrices=False)
-                Vr = Vh[:rank]
-                tail_e = float((S[rank:].square().sum() / S.square().sum()).item())
-                tail_energies.append(tail_e)
-                w_down = Vr.t().float().to(DEVICE)
-                w_up = Vr.float().to(DEVICE)
-            # Static FP8 latent scale (keep absmax <= 380 for safety margin inside +-448)
-            lat_cal = (X.float().to(DEVICE) @ w_down).abs().amax().item()
-            lat_scale = torch.tensor(max(lat_cal / 320.0, 1e-4), dtype=torch.float32, device=DEVICE)
-            g_list.append((w_down, w_up, lat_scale))
-        projs[key_v] = g_list
-    mean_tail = 100.0 * sum(tail_energies) / max(len(tail_energies), 1)
-    return projs, mean_tail
-
-
 def main() -> None:
     import argparse
 
@@ -689,18 +519,16 @@ def main() -> None:
     cfg = cfg_all["text_config"]
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     eval_ids = [torch.tensor(tok.encode(p), dtype=torch.long, device=DEVICE) for _, p in PROMPTS]
-    calib_ids = [torch.tensor(tok.encode(p), dtype=torch.long, device=DEVICE) for p in CALIB_TEXTS]
-    print(f"Eval tokens: {sum(x.numel() for x in eval_ids)} across {len(eval_ids)} prompts; "
-          f"Disjoint GLA calib tokens: {sum(x.numel() for x in calib_ids)} across {len(calib_ids)} texts")
+    print(f"Eval tokens: {sum(x.numel() for x in eval_ids)} across {len(eval_ids)} prompts")
 
     ws_f32 = WeightStore(None, set(), torch.float32, model_dir=model_dir)
     fp8_p = Path(args.fp8_path) if args.fp8_path else None
     ws_p3 = WeightStore(fp8_p, {"attn", "lm_head"} if fp8_p else set(), torch.float16, model_dir=model_dir)
 
-    print("\n[1/7] Running exact FP32 Oracle (48 visits, FP32 KV)...")
+    print("\n[1/5] Running exact FP32 Oracle (48 visits, FP32 KV)...")
     logits_f32, _ = run_inkling_variant(eval_ids, cfg, ws_f32, fp8_kv=False, fp16_compute=False)
 
-    print("[2/7] Running Phase 3 Baseline (FP8 attn+lm_head + FP8 KV) + recording Pass-2 KV...")
+    print("[2/5] Running Phase 3 Baseline (FP8 attn+lm_head + FP8 KV) + recording Pass-2 KV...")
     logits_p3, pass2_kv_0 = run_inkling_variant(eval_ids, cfg, ws_p3, fp8_kv=True, fp16_compute=True, record_pass2_kv=True)
     m_p3 = eval_metrics(logits_f32, logits_p3, eval_ids)
     print(f"  Phase 3 Baseline (exact KV)         | {m_p3}")
@@ -708,7 +536,7 @@ def main() -> None:
     results = {"p3_baseline": m_p3}
 
     # --- Candidate 1: ELR Last-Loop KV Caching (2 fixed-point passes for exact autoregressive trajectory) ---
-    print("\n[3/7] Evaluating ELR Last-Loop KV Caching (arXiv:2610.12582v1)...")
+    print("\n[3/5] Evaluating ELR Last-Loop KV Caching (arXiv:2610.12582v1)...")
     global_core = {11, 17}
     for name, layer_subset in [("elr_llkv_all_core", None), ("elr_llkv_global_core", global_core)]:
         _, pass2_kv_1 = run_inkling_variant(
@@ -725,7 +553,7 @@ def main() -> None:
         print(f"  {name:35s} | vs FP32: {m} | vs P3 top1={m_vs_p3['top1_pct']}% KL={m_vs_p3['kl_mean']}")
 
     # --- Candidate 2: LoopCD-Hidden (R=3 and R=2) ---
-    print("\n[4/7] Evaluating LoopCD-Hidden (arXiv:2610.02185v1)...")
+    print("\n[4/5] Evaluating LoopCD-Hidden (arXiv:2610.02185v1)...")
     for n_pass, omegas in [(3, [0.15, 0.30]), (2, [0.0, 0.25, 0.50, 0.75, 1.0])]:
         for om in omegas:
             name = f"loopcd_R{n_pass}_w{om:.2f}"
@@ -737,33 +565,10 @@ def main() -> None:
             results[name] = m
             print(f"  {name:35s} | vs FP32: {m}")
 
-    # --- Candidate 3: Post-Prologue TP4-Native GLA-g4 on the 8 Global Logical Visits ---
-    print("\n[5/7] Collecting strictly disjoint post-prologue global KV calibration stats...")
-    gla_stats: dict = {}
-    run_inkling_variant(
-        calib_ids, cfg, ws_p3, fp8_kv=True, fp16_compute=True,
-        record_global_gla_stats=gla_stats,
-    )
-
-    print("[6/7] Fitting & evaluating Post-Prologue GLA-g4 (Q/O-weighted & plain, FP8 latent KV)...")
-    for rank in [256, 192, 128]:
-        for qow in ([True, False] if rank == 256 else [True]):
-            tag = f"gla_g4_r{rank}_{'qo' if qow else 'plain'}_fp8"
-            projs, tail_pct = fit_post_prologue_gla(gla_stats, rank=rank, qo_weighted=qow)
-            logits_gla, _ = run_inkling_variant(
-                eval_ids, cfg, ws_p3, fp8_kv=True, fp16_compute=True,
-                gla_projs=projs, gla_fp8_latent=True,
-            )
-            m = eval_metrics(logits_f32, logits_gla, eval_ids)
-            m["calib_tail_energy_pct"] = round(tail_pct, 2)
-            m_vs_p3 = eval_metrics(logits_p3, logits_gla, eval_ids)
-            results[tag] = {"vs_fp32": m, "vs_p3": m_vs_p3}
-            print(f"  {tag:35s} | tail={tail_pct:5.2f}% | vs FP32: {m} | vs P3 top1={m_vs_p3['top1_pct']}% KL={m_vs_p3['kl_mean']}")
-
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(results, indent=2) + "\n")
-    print(f"\n[7/7] Done in {time.time() - t0:.1f}s! Saved {out_path}")
+    print(f"\n[5/5] Done in {time.time() - t0:.1f}s! Saved {out_path}")
 
 
 if __name__ == "__main__":

@@ -2,24 +2,29 @@
 # Launch thinkingmachines/Inkling-2-Mini on 4x V100-SXM2-16GB with inkling_v100 (1Cat-vLLM v1.5.4).
 #
 # Usage:
-#   # Native DSpark7 drafter:
+#   # Preferred zero-KV DFly2-KV drafter (0 B draft KV, zero draft prefill):
+#   MODEL_DIR=/path/to/Inkling-2-Mini DFLY2_DIR=/path/to/Inkling-2-Mini-DFly2 ./serve_inkling.sh
+#   # Alternative native DSpark7 drafter:
 #   MODEL_DIR=/path/to/Inkling-2-Mini DSPARK_DIR=/path/to/dspark_draft ./serve_inkling.sh
-#   # Zero-KV DFly2-KV drafter (0 B draft KV, zero draft prefill; see https://huggingface.co/hedgedhog/Inkling-2-Mini-GLA-g4-DFly2):
-#   MODEL_DIR=/path/to/Inkling-2-Mini DFLY2_DIR=/path/to/Inkling-2-Mini-GLA-g4-DFly2 ./serve_inkling.sh
 #
 # Optional env vars:
-#   DFLY2_DIR=<path>               Zero-KV DFly2-KV drafter directory (takes precedence over DSPARK_DIR)
+#   DFLY2_DIR=<path>               Preferred zero-KV DFly2-KV drafter directory (takes precedence over DSPARK_DIR)
 #   INKLING_DFLY2_DTYPE=fp16       DFly2-KV drafter linear dtype: fp16 (default, 165 MB/GPU) or fp8 (83 MB/GPU)
 #   KV_DTYPE=fp8                   Target KV cache dtype: fp8 (default, near-lossless) or float16 (exact FP16 KV)
 #   INKLING_FP8_DENSE_PATH=<path>  Offline absmax FP8 dense weights (from tools/quantize_dense_fp8.py)
 #   INKLING_FP8_TIERS=attn,lm_head Dense tiers quantized to FP8 (default: attn,lm_head)
 #   INKLING_SPEC_K="7@1,5@2,3@4"   Adaptive speculative verify width by concurrency
-#   INKLING_K8V4=0                 Opt-in Global K8V4 paged KV (400 B/tok, 1.28x vs FP8; composable with ELR, mutually exclusive with GLA)
+#   INKLING_K6V4=0                 Opt-in Global TurboQuant K6V4 paged KV (336 B/tok, bs=64/96, +32.4% GPU KV; composable with ELR)
+#   INKLING_K6V4_SINKS=64          Exact-FP8 V side-pool sink tokens for K6V4 (0 disables)
+#   INKLING_K6V4_RECENT=256        Exact-FP8 V side-pool recent window tokens for K6V4 (0 disables)
+#   INKLING_TS_QJL2=0              Opt-in Global Tiered Two-Stage QJL2(K6V4) KV (160 B/tok GPU index, bs=64/192 + host-RAM K6V4 mirror; composable with ELR)
+#   INKLING_TS_TOP_FRAC=0.125      Stage-2 K6V4 page upgrade budget for TS-QJL2 (0.125 or 0.25)
+#   INKLING_TS_HOT_MB=256          Tier-1 GPU hot-page K6V4 LRU cache size per TP rank (MiB)
+#   INKLING_K8V4=0                 Opt-in Global K8V4 paged KV (400 B/tok, bs=64/80; composable with ELR)
 #   INKLING_K8V4_H32=1             H_32 Walsh-Hadamard V rotation for K8V4 (default: 1; recommended for Inkling V outliers)
-#   INKLING_K8V4_SINKS=0           Opt-in Exact-FP8 V side-pool sink token count (e.g. 64; 0 disables)
-#   INKLING_K8V4_RECENT=0          Opt-in Exact-FP8 V side-pool recent window tokens (e.g. 256; 0 disables)
-#   INKLING_GLA_PATH=<path>        Opt-in Post-Prologue GLA-g4 projectors (r=256/320/352/384; from calibrate_gla_g4.py or distill_gla_g4.py)
-#   INKLING_ELR_GLOBAL_KV=0        Opt-in ELR Last-Loop KV sharing on L11/L17 (set 1 to enable; composable with K8V4 or GLA)
+#   INKLING_K8V4_SINKS=0           Opt-in Exact-FP8 V side-pool sink token count for K8V4 (e.g. 64; 0 disables)
+#   INKLING_K8V4_RECENT=0          Opt-in Exact-FP8 V side-pool recent window tokens for K8V4 (e.g. 256; 0 disables)
+#   INKLING_ELR_GLOBAL_KV=0        Opt-in ELR Last-Loop KV sharing on L11/L17 (set 1 to enable; composable with K6V4, TS-QJL2, or K8V4)
 #   PREFIX_CACHING=1               Default 1 (--enable-prefix-caching auto-enables lossless RingAPC on top of RingConv; set 0 for --no-enable-prefix-caching)
 #   KV_OFFLOAD_GB=0                Optional native Host RAM KV cache tier in GiB (e.g. 64 => --kv-offloading-backend native --kv-offloading-size 64)
 #   INKLING_RING_APC_STRIDE=512    Token checkpoint stride for RingAPC prefix caching

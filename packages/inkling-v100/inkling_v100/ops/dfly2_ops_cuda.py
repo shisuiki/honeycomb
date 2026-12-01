@@ -112,9 +112,9 @@ def empty_f32(device: torch.device) -> torch.Tensor:
     return t
 
 
-def plan_dfly2_splits(is_local: bool, num_reqs: int, q: int, is_gla: bool = False) -> int:
+def plan_dfly2_splits(is_local: bool, num_reqs: int, q: int) -> int:
     """Wave-aligned split-KV count on 80-SM Volta V100."""
-    work = max(1, num_reqs * 2)  # 2 KV heads (or 2 m_tiles for GLA)
+    work = max(1, num_reqs * 2)  # 2 KV heads
     if is_local:
         # SWA-1024 = at most 32 tiles of 32 tokens.
         if work <= 4:

@@ -156,7 +156,7 @@ __device__ __forceinline__ void i4x8_to_h2(unsigned w32, __half2 sc_h2,
   b3 = dec(x1 >> 4);
 }
 
-// Exact IEEE-754 RNE FP32 -> uint8 E4M3FN (saturating +-448.0), bit-identical to attn_rel_gla.cu.
+// Exact IEEE-754 RNE FP32 -> uint8 E4M3FN (saturating +-448.0).
 __device__ __forceinline__ uint8_t f32_to_e4m3_u8(float x) {
   const uint32_t bits = __float_as_uint(x);
   const uint32_t sign = (bits >> 24) & 0x80u;

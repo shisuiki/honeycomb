@@ -163,7 +163,7 @@ __device__ __forceinline__ void i4x8_to_h2(unsigned w32, __half2 sc_h2,
   b3 = dec(x1 >> 4);
 }
 
-// Exact IEEE-754 RNE FP32 -> E4M3FN byte (saturating +-448.0), bit-identical to attn_gla_mq.cu & 1Cat.
+// Exact IEEE-754 RNE FP32 -> E4M3FN byte (saturating +-448.0), bit-identical to 1Cat-vLLM.
 __device__ __forceinline__ uint8_t f32_to_e4m3fn(float x) {
   const unsigned u = __float_as_uint(x);
   const unsigned sign = (u >> 24) & 0x80u;

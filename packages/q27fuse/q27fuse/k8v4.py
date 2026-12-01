@@ -1,6 +1,6 @@
 """q27fuse.k8v4 - Zero-spill Volta (sm_70) K8V4 paged KV cache & Exact-FP8 Sinks/Recent backend for Qwen3.8-27B.
 
-Activated only when Q27_K8V4=1 (mutually exclusive with Q27_GLA_CKPT; zero impact when unset/0).
+Activated only when Q27_K8V4=1 (mutually exclusive with Q27_K6V4, Q27_TS_QJL2; zero impact when unset/0).
 
 Storage layout inside standard vLLM kv_cache [num_blocks, 2, page, Hkv, 200] uint8 (400 B/tok, 1.28x over FP8):
   - Region 0 (K8):      [page, Hkv, 256] uint8  exact E4M3FN (16B-aligned)
@@ -560,9 +560,6 @@ def _make_k8v4_impl_forward(owner_mod):
 def apply() -> None:
     if not enabled():
         return
-    assert not os.environ.get("Q27_GLA_CKPT", "").strip(), (
-        "q27fuse: Q27_K8V4=1 and Q27_GLA_CKPT are mutually exclusive!"
-    )
 
     from vllm.distributed import get_tensor_model_parallel_rank
     from vllm.model_executor.models.qwen3_next import Qwen3NextAttention

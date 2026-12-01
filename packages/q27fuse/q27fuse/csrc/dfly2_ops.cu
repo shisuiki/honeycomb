@@ -1,8 +1,8 @@
 // dfly2_ops.cu - Fused Volta sm_70 kernels for Qwen3.8-27B DFly2-KV drafter (TP4, H=5120, Hq_local=6, Hkv_local=1,
 // D=256, rotary_dim=64, rope_theta=1e7, block_size=6, zero-centered Gemma RMSNorm everywhere).
 //
-// Zero-allocation, CUDA-graph safe, supports BOTH Exact E4M3 target KV and GLA-g4 (r_lat in {192, 256}) compressed
-// target KV without retraining.
+// Zero-allocation, CUDA-graph safe, compatible across Exact FP8, K8V4, TurboQuant K6V4, and
+// Tiered TS-QJL2(K6V4) target KV caches without retraining.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -19,8 +19,6 @@ constexpr int HD = 256;
 constexpr int R_DIM = 64;
 constexpr int R_HALF = 32;
 constexpr int BLK = 6;
-constexpr int GLA_ROPE_DIM = 62;
-constexpr int GLA_NOPE_DIM = 194;
 constexpr int HC_MLP_I = 1280;   // 5120 / 4 TP4 shard
 
 // Exact FP32 inv_freq = 1.0 / (1e7 ** (2*i / 64)) for i = 0..31 (matches Qwen3.5/3.8 rope_theta = 1e7)
@@ -304,81 +302,16 @@ k_stage_b_qk_prep(const __half* __restrict__ qkv, const int* __restrict__ anchor
 }
 
 // =================================================================================================
-// 5. dfly2_gla_q_absorb: convert post-RoPE draft q [N, 6, 256] -> q_cat [N, 6, R_LAT + 64]
-//    Un-rotates dropped pair 31 (dims 31, 63) so q_nope = [unrot_31, unrot_63, q[64..255]] matches
-//    target GLA-g4's k_up_sc_cm [194, R_LAT] exactly, and copies kept RoPE dims [0..30, 32..62, 0, 0].
+// 5. dfly2_stage_b_merge: exact 6x6 ephemeral block online-softmax merge + sigmoid(gate)
 // =================================================================================================
-template <int R_LAT>
-__global__ void __launch_bounds__(192)
-k_gla_q_absorb(const __half* __restrict__ q_in, const int* __restrict__ anchor_pos, int stride_blk, int slot_fixed,
-               const __half* __restrict__ w_k_up_sc, __half* __restrict__ q_cat) {
-  constexpr int ROW_B = R_LAT + 64;
-  constexpr int QN_STRIDE = 200;
-  __shared__ __align__(16) __half q_nope_sm[NQ * QN_STRIDE];
-
-  const int n = blockIdx.x;
-  const int by = blockIdx.y;   // 0 .. R_LAT/64 - 1
-  const int h = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-
-  const __half* qh = q_in + ((int64_t)n * NQ + h) * HD;
-  __half* qn = q_nope_sm + h * QN_STRIDE;
-
-  // Compute exact position to un-rotate pair 31
-  const int b = (stride_blk > 0) ? (n / stride_blk) : n;
-  const int s = (stride_blk > 0) ? (n % stride_blk) : slot_fixed;
-  const float pos = (float)(anchor_pos[b] + s);
-
-  if (lane == 0) {
-    float sn, cs;
-    sincosf(pos * D_INV_FREQ[31], &sn, &cs);
-    const float y1 = __half2float(qh[31]);
-    const float y2 = __half2float(qh[63]);
-    qn[0] = __float2half_rn(y1 * cs + y2 * sn);
-    qn[1] = __float2half_rn(y2 * cs - y1 * sn);
-  }
-  for (int i = lane; i < 192; i += 32) qn[2 + i] = qh[64 + i];
-  __syncwarp(0xffffffffu);
-
-  __half* dst = q_cat + ((int64_t)n * NQ + h) * ROW_B;
-  if (by == 0) {
-    if (lane < 31) {
-      dst[R_LAT + lane] = qh[lane];
-      dst[R_LAT + 31 + lane] = qh[32 + lane];
-    } else {
-      dst[R_LAT + 62] = __float2half_rn(0.f);
-      dst[R_LAT + 63] = __float2half_rn(0.f);
-    }
-  }
-
-  const int col = by * 64 + 2 * lane;
-  float a0 = 0.f, a1 = 0.f;
-  const __half* wcol = w_k_up_sc + col;
-#pragma unroll 4
-  for (int k = 0; k < GLA_NOPE_DIM; k++) {
-    const float qv = __half2float(qn[k]);
-    const float2 wf = __half22float2(*reinterpret_cast<const __half2*>(wcol + (int64_t)k * R_LAT));
-    a0 = fmaf(qv, wf.x, a0);
-    a1 = fmaf(qv, wf.y, a1);
-  }
-  *reinterpret_cast<__half2*>(dst + col) = __floats2half2_rn(a0, a1);
-}
-
-// =================================================================================================
-// 6. dfly2_stage_b_merge: exact 6x6 ephemeral block online-softmax merge + sigmoid(gate)
-//    Supports Exact mode (R_LAT == 0: reads o_ctx [B*6, 6, 256]) and GLA mode (R_LAT in {192, 256}:
-//    fuses o_lat [B*6, 6, R_LAT] @ w_v_up_cm [R_LAT, 256] in-kernel!).
-// =================================================================================================
-template <int R_LAT>
 __global__ void __launch_bounds__(192)
 k_stage_b_merge(const __half* __restrict__ o_in, const float* __restrict__ lse_ctx,
                 const __half* __restrict__ q_in, const __half* __restrict__ k_blk,
                 const __half* __restrict__ v_blk, const __half* __restrict__ qkv,
-                const __half* __restrict__ w_v_up_cm, __half* __restrict__ out, float scale) {
+                __half* __restrict__ out, float scale) {
   // Grid: (B, NQ), 6 warps per CTA (warp qi owns query slot qi in 0..5)
   __shared__ __align__(16) __half sk[BLK * HD];
   __shared__ __align__(16) __half sv[BLK * HD];
-  __shared__ __align__(16) __half solat[R_LAT > 0 ? BLK * R_LAT : 1];
 
   const int b = blockIdx.x;
   const int h = blockIdx.y;
@@ -396,11 +329,6 @@ k_stage_b_merge(const __half* __restrict__ o_in, const float* __restrict__ lse_c
     vs[i] = vg[i];
   }
   const int row = b * BLK + qi;
-  if constexpr (R_LAT > 0) {
-    const __half* ol_src = o_in + ((int64_t)row * NQ + h) * R_LAT;
-    __half* ol_dst = solat + qi * R_LAT;
-    for (int d = lane; d < R_LAT; d += 32) ol_dst[d] = ol_src[d];
-  }
   __syncthreads();
 
   // Load query q[row, h, :] (8 floats per lane)
@@ -449,16 +377,7 @@ k_stage_b_merge(const __half* __restrict__ o_in, const float* __restrict__ lse_c
 #pragma unroll
   for (int k = 0; k < 8; k++) {
     const int d = k * 32 + lane;
-    float oc;
-    if constexpr (R_LAT == 0) {
-      oc = __half2float(o_in[((int64_t)row * NQ + h) * HD + d]);
-    } else {
-      const __half* ol = solat + qi * R_LAT;
-      float acc = 0.f;
-#pragma unroll 4
-      for (int r = 0; r < R_LAT; r++) acc = fmaf(__half2float(ol[r]), __half2float(w_v_up_cm[(int64_t)r * HD + d]), acc);
-      oc = acc;
-    }
+    const float oc = __half2float(o_in[((int64_t)row * NQ + h) * HD + d]);
     float val = ac * oc;
 #pragma unroll
     for (int j = 0; j < BLK; j++) val = fmaf(w_j[j], __half2float(sv[j * HD + d]), val);
@@ -631,22 +550,20 @@ k_stage_c_qk_silu(const __half* __restrict__ mega, const int* __restrict__ ancho
 }
 
 // =================================================================================================
-// 10. dfly2_stage_c_combine: causal 1 x (slot+1) block attention with block_rel_bias + block_sink,
-//     gated by tanh(gate_raw + block_gate_bias[:, slot]), added to ctx_out (Exact or GLA v_up),
-//     written straight into out_in[:, 0:1536] with row stride out_stride.
+// 9. dfly2_stage_c_combine: causal 1 x (slot+1) block attention with block_rel_bias + block_sink,
+//    gated by tanh(gate_raw + block_gate_bias[:, slot]), added to ctx_out,
+//    written straight into out_in[:, 0:1536] with row stride out_stride.
 // =================================================================================================
-template <int R_LAT>
 __global__ void __launch_bounds__(192)
 k_stage_c_combine(const __half* __restrict__ o_in, const __half* __restrict__ q_in,
                   const __half* __restrict__ blk_k, const __half* __restrict__ blk_v,
                   const __half* __restrict__ gate_raw, const __half* __restrict__ block_gate_bias,
                   const __half* __restrict__ block_rel_bias, const __half* __restrict__ block_sink,
-                  const __half* __restrict__ w_v_up_cm, __half* __restrict__ out_in,
+                  __half* __restrict__ out_in,
                   int gate_stride, int out_stride, int slot, int bias_stride, float scale) {
   // Grid: (B,), 6 warps (one per local Q head h = 0..5)
   __shared__ __align__(16) __half sk[BLK * HD];
   __shared__ __align__(16) __half sv[BLK * HD];
-  __shared__ __align__(16) __half solat[R_LAT > 0 ? NQ * R_LAT : 1];
 
   const int b = blockIdx.x;
   const int tid = threadIdx.x;
@@ -662,11 +579,6 @@ k_stage_c_combine(const __half* __restrict__ o_in, const __half* __restrict__ q_
   for (int i = tid; i < n_vis * (HD / 8); i += 192) {
     ks[i] = kg[i];
     vs[i] = vg[i];
-  }
-  if constexpr (R_LAT > 0) {
-    const __half* ol_src = o_in + ((int64_t)b * NQ + h) * R_LAT;
-    __half* ol_dst = solat + h * R_LAT;
-    for (int d = lane; d < R_LAT; d += 32) ol_dst[d] = ol_src[d];
   }
   __syncthreads();
 
@@ -703,16 +615,7 @@ k_stage_c_combine(const __half* __restrict__ o_in, const __half* __restrict__ q_
 #pragma unroll
   for (int k = 0; k < 8; k++) {
     const int d = k * 32 + lane;
-    float oc;
-    if constexpr (R_LAT == 0) {
-      oc = __half2float(o_in[((int64_t)b * NQ + h) * HD + d]);
-    } else {
-      const __half* ol = solat + h * R_LAT;
-      float acc = 0.f;
-#pragma unroll 4
-      for (int r = 0; r < R_LAT; r++) acc = fmaf(__half2float(ol[r]), __half2float(w_v_up_cm[(int64_t)r * HD + d]), acc);
-      oc = acc;
-    }
+    const float oc = __half2float(o_in[((int64_t)b * NQ + h) * HD + d]);
     float br = 0.f;
     for (int j = 0; j < n_vis; j++) br = fmaf(w_j[j], __half2float(sv[j * HD + d]), br);
     dst[d] = __float2half_rn(oc + g_val * br);
@@ -994,79 +897,21 @@ void dfly2_stage_b_qk_prep(torch::Tensor qkv, torch::Tensor anchor_pos, torch::T
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_stage_b_qk_prep failed");
 }
 
-void dfly2_gla_q_absorb(torch::Tensor q_in, torch::Tensor anchor_pos, int64_t stride_blk, int64_t slot_fixed,
-                        torch::Tensor w_k_up_sc, torch::Tensor q_cat) {
-  const int N = (int)q_in.size(0);
-  if (N <= 0) return;
-  const int r_lat = (int)w_k_up_sc.size(1);
-  TORCH_CHECK(r_lat == 192 || r_lat == 256 || r_lat == 320, "dfly2_gla_q_absorb: r_lat must be 192, 256, or 320");
-  const at::cuda::CUDAGuard guard(q_in.device());
-  dim3 grid((unsigned)N, (unsigned)(r_lat / 64));
-  auto st = at::cuda::getCurrentCUDAStream();
-  if (r_lat == 192) {
-    k_gla_q_absorb<192><<<grid, 192, 0, st>>>(
-        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()), anchor_pos.data_ptr<int>(),
-        (int)stride_blk, (int)slot_fixed, reinterpret_cast<const __half*>(w_k_up_sc.data_ptr<at::Half>()),
-        reinterpret_cast<__half*>(q_cat.data_ptr<at::Half>()));
-  } else if (r_lat == 256) {
-    k_gla_q_absorb<256><<<grid, 192, 0, st>>>(
-        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()), anchor_pos.data_ptr<int>(),
-        (int)stride_blk, (int)slot_fixed, reinterpret_cast<const __half*>(w_k_up_sc.data_ptr<at::Half>()),
-        reinterpret_cast<__half*>(q_cat.data_ptr<at::Half>()));
-  } else {
-    k_gla_q_absorb<320><<<grid, 192, 0, st>>>(
-        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()), anchor_pos.data_ptr<int>(),
-        (int)stride_blk, (int)slot_fixed, reinterpret_cast<const __half*>(w_k_up_sc.data_ptr<at::Half>()),
-        reinterpret_cast<__half*>(q_cat.data_ptr<at::Half>()));
-  }
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_gla_q_absorb failed");
-}
-
 void dfly2_stage_b_merge(torch::Tensor o_in, torch::Tensor lse_ctx, torch::Tensor q_in, torch::Tensor k_blk,
-                         torch::Tensor v_blk, torch::Tensor qkv, c10::optional<torch::Tensor> w_v_up_cm,
+                         torch::Tensor v_blk, torch::Tensor qkv,
                          torch::Tensor out, double scale) {
   const int B = (int)k_blk.size(0);
   if (B <= 0) return;
   const at::cuda::CUDAGuard guard(q_in.device());
   dim3 grid((unsigned)B, (unsigned)NQ);
   auto st = at::cuda::getCurrentCUDAStream();
-  const bool gla = w_v_up_cm.has_value() && w_v_up_cm->defined() && w_v_up_cm->numel() > 0;
-  const int r_lat = gla ? (int)w_v_up_cm->size(0) : 0;
-  const __half* wv = gla ? reinterpret_cast<const __half*>(w_v_up_cm->data_ptr<at::Half>()) : nullptr;
-  if (r_lat == 0) {
-    k_stage_b_merge<0><<<grid, 192, 0, st>>>(
-        reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()), lse_ctx.data_ptr<float>(),
-        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(k_blk.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(v_blk.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(qkv.data_ptr<at::Half>()), nullptr,
-        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), (float)scale);
-  } else if (r_lat == 192) {
-    k_stage_b_merge<192><<<grid, 192, 0, st>>>(
-        reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()), lse_ctx.data_ptr<float>(),
-        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(k_blk.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(v_blk.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(qkv.data_ptr<at::Half>()), wv,
-        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), (float)scale);
-  } else if (r_lat == 256) {
-    k_stage_b_merge<256><<<grid, 192, 0, st>>>(
-        reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()), lse_ctx.data_ptr<float>(),
-        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(k_blk.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(v_blk.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(qkv.data_ptr<at::Half>()), wv,
-        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), (float)scale);
-  } else {
-    TORCH_CHECK(r_lat == 320, "dfly2_stage_b_merge: r_lat must be 0, 192, 256, or 320");
-    k_stage_b_merge<320><<<grid, 192, 0, st>>>(
-        reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()), lse_ctx.data_ptr<float>(),
-        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(k_blk.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(v_blk.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(qkv.data_ptr<at::Half>()), wv,
-        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), (float)scale);
-  }
+  k_stage_b_merge<<<grid, 192, 0, st>>>(
+      reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()), lse_ctx.data_ptr<float>(),
+      reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(k_blk.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(v_blk.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(qkv.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(out.data_ptr<at::Half>()), (float)scale);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_stage_b_merge failed");
 }
 
@@ -1118,7 +963,7 @@ void dfly2_stage_c_qk_silu(torch::Tensor mega, torch::Tensor anchor_pos, torch::
 
 void dfly2_stage_c_combine(torch::Tensor o_in, torch::Tensor q_in, torch::Tensor blk_k, torch::Tensor blk_v,
                            torch::Tensor gate_raw, torch::Tensor block_gate_bias, torch::Tensor block_rel_bias,
-                           torch::Tensor block_sink, c10::optional<torch::Tensor> w_v_up_cm,
+                           torch::Tensor block_sink,
                            torch::Tensor out_in, int64_t slot, double scale) {
   const int B = (int)q_in.size(0);
   if (B <= 0) return;
@@ -1127,59 +972,17 @@ void dfly2_stage_c_combine(torch::Tensor o_in, torch::Tensor q_in, torch::Tensor
   const int bias_stride = (int)block_gate_bias.size(1);
   const int gate_stride = (int)gate_raw.stride(0);
   const int out_stride = (int)out_in.stride(0);
-  const bool gla = w_v_up_cm.has_value() && w_v_up_cm->defined() && w_v_up_cm->numel() > 0;
-  const int r_lat = gla ? (int)w_v_up_cm->size(0) : 0;
-  const __half* wv = gla ? reinterpret_cast<const __half*>(w_v_up_cm->data_ptr<at::Half>()) : nullptr;
-  if (r_lat == 0) {
-    k_stage_c_combine<0><<<(unsigned)B, 192, 0, st>>>(
-        reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(blk_k.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(blk_v.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(gate_raw.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_gate_bias.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_rel_bias.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_sink.data_ptr<at::Half>()), nullptr,
-        reinterpret_cast<__half*>(out_in.data_ptr<at::Half>()),
-        gate_stride, out_stride, (int)slot, bias_stride, (float)scale);
-  } else if (r_lat == 192) {
-    k_stage_c_combine<192><<<(unsigned)B, 192, 0, st>>>(
-        reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(blk_k.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(blk_v.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(gate_raw.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_gate_bias.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_rel_bias.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_sink.data_ptr<at::Half>()), wv,
-        reinterpret_cast<__half*>(out_in.data_ptr<at::Half>()),
-        gate_stride, out_stride, (int)slot, bias_stride, (float)scale);
-  } else if (r_lat == 256) {
-    k_stage_c_combine<256><<<(unsigned)B, 192, 0, st>>>(
-        reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(blk_k.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(blk_v.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(gate_raw.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_gate_bias.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_rel_bias.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_sink.data_ptr<at::Half>()), wv,
-        reinterpret_cast<__half*>(out_in.data_ptr<at::Half>()),
-        gate_stride, out_stride, (int)slot, bias_stride, (float)scale);
-  } else {
-    TORCH_CHECK(r_lat == 320, "dfly2_stage_c_combine: r_lat must be 0, 192, 256, or 320");
-    k_stage_c_combine<320><<<(unsigned)B, 192, 0, st>>>(
-        reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(blk_k.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(blk_v.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(gate_raw.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_gate_bias.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_rel_bias.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(block_sink.data_ptr<at::Half>()), wv,
-        reinterpret_cast<__half*>(out_in.data_ptr<at::Half>()),
-        gate_stride, out_stride, (int)slot, bias_stride, (float)scale);
-  }
+  k_stage_c_combine<<<(unsigned)B, 192, 0, st>>>(
+      reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(blk_k.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(blk_v.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(gate_raw.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(block_gate_bias.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(block_rel_bias.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(block_sink.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(out_in.data_ptr<at::Half>()),
+      gate_stride, out_stride, (int)slot, bias_stride, (float)scale);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_stage_c_combine failed");
 }
 
@@ -1262,7 +1065,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("stage_a_prep", &dfly2_stage_a_prep);
   m.def("stage_a_fuse_norm", &dfly2_stage_a_fuse_norm);
   m.def("stage_b_qk_prep", &dfly2_stage_b_qk_prep);
-  m.def("gla_q_absorb", &dfly2_gla_q_absorb);
   m.def("stage_b_merge", &dfly2_stage_b_merge);
   m.def("stage_c_prep", &dfly2_stage_c_prep);
   m.def("stage_c_slot0_kv", &dfly2_stage_c_slot0_kv);
