@@ -14,8 +14,12 @@
 #   INKLING_FP8_DENSE_PATH=<path>  Offline absmax FP8 dense weights (from tools/quantize_dense_fp8.py)
 #   INKLING_FP8_TIERS=attn,lm_head Dense tiers quantized to FP8 (default: attn,lm_head)
 #   INKLING_SPEC_K="7@1,5@2,3@4"   Adaptive speculative verify width by concurrency
-#   INKLING_GLA_PATH=<path>        Opt-in Post-Prologue GLA-g4 r=256 projectors (from tools/calibrate_gla_g4.py)
-#   INKLING_ELR_GLOBAL_KV=0        Opt-in ELR Last-Loop KV sharing on L11/L17 (set 1 to enable; composable with GLA)
+#   INKLING_K8V4=0                 Opt-in Global K8V4 paged KV (400 B/tok, 1.28x vs FP8; composable with ELR, mutually exclusive with GLA)
+#   INKLING_K8V4_H32=1             H_32 Walsh-Hadamard V rotation for K8V4 (default: 1; recommended for Inkling V outliers)
+#   INKLING_K8V4_SINKS=0           Opt-in Exact-FP8 V side-pool sink token count (e.g. 64; 0 disables)
+#   INKLING_K8V4_RECENT=0          Opt-in Exact-FP8 V side-pool recent window tokens (e.g. 256; 0 disables)
+#   INKLING_GLA_PATH=<path>        Opt-in Post-Prologue GLA-g4 projectors (r=256/320/352/384; from calibrate_gla_g4.py or distill_gla_g4.py)
+#   INKLING_ELR_GLOBAL_KV=0        Opt-in ELR Last-Loop KV sharing on L11/L17 (set 1 to enable; composable with K8V4 or GLA)
 #   PREFIX_CACHING=1               Default 1 (--enable-prefix-caching auto-enables lossless RingAPC on top of RingConv; set 0 for --no-enable-prefix-caching)
 #   KV_OFFLOAD_GB=0                Optional native Host RAM KV cache tier in GiB (e.g. 64 => --kv-offloading-backend native --kv-offloading-size 64)
 #   INKLING_RING_APC_STRIDE=512    Token checkpoint stride for RingAPC prefix caching

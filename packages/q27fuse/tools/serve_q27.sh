@@ -10,7 +10,11 @@
 #   Q27_FUSE=1         Enable q27fuse plugin (default: 1; set 0 for stock 1Cat-vLLM)
 #   Q27_SPF=1          Enable exact short/agentic prefill kernels (default: 1)
 #   Q27_PF_PK=0        Opt-in packed H_32 long prefill (default: 0; optional Q27_PF_H32_PLANE=<dir> for 1-bit plane)
-#   Q27_GLA_CKPT=""    Opt-in TP4-native GLA-g4 compressed KV checkpoint (.safetensors or .pt; compatible with dfly2!)
+#   Q27_K8V4=0         Opt-in K8V4 paged KV cache (400 B/tok, 1.28x vs FP8; mutually exclusive with Q27_GLA_CKPT)
+#   Q27_K8V4_H32=0     Opt-in H_32 Walsh-Hadamard V rotation for K8V4 (default: 0; Q27 V is smooth without H_32)
+#   Q27_K8V4_SINKS=0   Opt-in Exact-FP8 V side-pool sink token count (e.g. 64; 0 disables)
+#   Q27_K8V4_RECENT=0  Opt-in Exact-FP8 V side-pool recent window tokens (e.g. 256; 0 disables)
+#   Q27_GLA_CKPT=""    Opt-in TP4-native GLA-g4 compressed KV checkpoint (r=192/256/320 .safetensors or .pt; compatible with dfly2!)
 set -euo pipefail
 
 MODEL_DIR="${MODEL_DIR:-${1:-}}"

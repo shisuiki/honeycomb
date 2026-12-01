@@ -21,7 +21,7 @@ t0=$(date +%s)
 python3 - <<'PY'
 import time
 import q27fuse
-from q27fuse import ops, attnv, gdnv, smallrows, draftscreen, tail, head, pf2, pk_h32, shortpf, gla
+from q27fuse import ops, attnv, gdnv, smallrows, draftscreen, tail, head, pf2, pk_h32, shortpf, gla, k8v4, dfly2
 
 t = time.time()
 print("package:", q27fuse.__file__, flush=True)
@@ -43,6 +43,8 @@ exts = [
     ("mlp_short", shortpf.mlp_short_ext),
     ("fp8_short", shortpf.fp8_short_ext),
     ("attn_gla_mq", gla.gla_ext),
+    ("attn_k8v4_mq", k8v4.k8v4_ext),
+    ("dfly2_ops", dfly2.dfly2_ext),
 ]
 for name, fn in exts:
     t1 = time.time()

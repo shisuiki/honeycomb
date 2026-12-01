@@ -346,33 +346,35 @@ __device__ __forceinline__ void bar_set(int sg) {
   if constexpr (NG == 1) {
     __syncthreads();
   } else {
-    asm volatile("bar.sync %0, 128;" ::"r"(1 + sg) : "memory");
+    if (sg == 0) asm volatile("bar.sync 1, 128;" ::: "memory");
+    else asm volatile("bar.sync 2, 128;" ::: "memory");
   }
 }
 
 template <int R_LAT, int RG_SET, int NG>
 struct GLA {
-  static_assert(R_LAT == 192 || R_LAT == 256, "R_LAT must be 192 or 256");
+  static_assert(R_LAT == 192 || R_LAT == 256 || R_LAT == 320, "R_LAT must be 192, 256, or 320");
   static_assert(RG_SET >= 1 && RG_SET <= 3, "RG_SET must be in 1..3");
   static_assert(NG == 1 || NG == 2, "NG must be 1 or 2");
 
   static constexpr int NT = NT_SET * NG;               // 128 (NG=1) or 256 (NG=2)
   static constexpr int RG_CTA = RG_SET * NG;           // total row groups in CTA (1, 2, 4, 6)
-  static constexpr int ROW_B = R_LAT + 64;             // 256 (R=192) or 320 (R=256)
-  static constexpr int HALF_B = ROW_B / 2;             // 128 or 160
-  static constexpr int NV_HALF = HALF_B / 16;          // 8 or 10 uint4s per token half
-  // uint4s per thread per tile: NG=1 -> 4 (192) / 5 (256); NG=2 -> 2 (192) / 3 (256)
+  static constexpr int ROW_B = R_LAT + 64;             // 256 (192), 320 (256), or 384 (320)
+  static constexpr int HALF_B = ROW_B / 2;             // 128, 160, or 192
+  static constexpr int NV_HALF = HALF_B / 16;          // 8, 10, or 12 uint4s per token half
+  // uint4s per thread per tile: NG=1 -> 4/5/6; NG=2 -> 2/3/3
   static constexpr int NVEC = ((TILE * ROW_B) / 16 + NT - 1) / NT;
-  static constexpr int TS_W = ROW_B / 4 + 7;           // 71 (mod 32 = 7) or 87 (mod 32 = 23 = -9): 0-way QK, ~0-way PV
-  static constexpr int TS_B = TS_W * 4;                // 284 or 348 bytes per tile row
-  static constexpr int QS = ROW_B + 4;                 // 260 or 324 halves (8-byte aligned, 0-way QK bank conflicts)
+  static constexpr int TS_W = ROW_B / 4 + 7;           // 71, 87, or 103 (mod 32 = 7, 23, 7): 0-way QK, ~0-way PV
+  static constexpr int TS_B = TS_W * 4;                // 284, 348, or 412 bytes per tile row
+  static constexpr int QS = ROW_B + 4;                 // 260, 324, or 388 halves (8-byte aligned, 0-way QK)
   static constexpr int PS = TILE + 8;                  // 40 halves (0-way PV bank conflicts)
   static constexpr int R_SET = 8 * RG_SET;
   static constexpr int R = 8 * RG_CTA;
   static constexpr int RGW = (RG_SET + NW - 1) / NW;   // always 1 for RG_SET <= 3
-  static constexpr int DK_B = ROW_B / NW;              // 64 or 80 QK bytes/dims per warp
-  static constexpr int DK_W = DK_B / 4;                // 16 or 20 QK u32 steps per warp
-  static constexpr int DV = R_LAT / NW;                // 48 or 64 PV output dims per warp
+  static constexpr int DK_B = ROW_B / NW;              // 64, 80, or 96 QK bytes/dims per warp
+  static constexpr int DK_W = DK_B / 4;                // 16, 20, or 24 QK u32 steps per warp
+  static constexpr int DV = R_LAT / NW;                // 48, 64, or 80 PV output dims per warp
+  static constexpr int NJ = (R_LAT == 320) ? 3 : 2;    // m8n8 quadpair output blocks per warp (32+16 / 32+32 / 32+32+16)
 
   // Dynamic SMEM layout (all offsets >= 16-byte aligned; Tbuf/InvR/Ts shared by all NG warp-sets):
   //   Qs   [R][QS]                   fp16  (0-way QK reads)
@@ -558,6 +560,7 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
   constexpr int DK_B = C::DK_B;
   constexpr int DK_W = C::DK_W;
   constexpr int DV = C::DV;
+  constexpr int NJ = C::NJ;
 
   extern __shared__ __align__(16) uint8_t sm[];
   const int tid = threadIdx.x;
@@ -673,12 +676,24 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
       rbuf[2] = load_one(tok0, poff, true, tok0_, ch0);
       rbuf[3] = load_one(tok0, poff, true, tok1_, ch1);
       rbuf[4] = load_one(tok0, poff, v4, tok4, ch4);
+    } else if constexpr (NG == 1 && R_LAT == 320) {
+      // NT=128, NV_HALF=12, NVEC=6 (384 k + 384 v = 768 uint4s / 128 threads = 6 exact, zero branches!)
+      const int i0 = tid, i1 = tid + 128, i2 = tid + 256;
+      const int t0_ = i0 / 12, c0_ = i0 % 12;
+      const int t1_ = i1 / 12, c1_ = i1 % 12;
+      const int t2_ = i2 / 12, c2_ = i2 % 12;
+      rbuf[0] = load_one(tok0, poff, false, t0_, c0_);
+      rbuf[1] = load_one(tok0, poff, false, t1_, c1_);
+      rbuf[2] = load_one(tok0, poff, false, t2_, c2_);
+      rbuf[3] = load_one(tok0, poff, true, t0_, c0_);
+      rbuf[4] = load_one(tok0, poff, true, t1_, c1_);
+      rbuf[5] = load_one(tok0, poff, true, t2_, c2_);
     } else if constexpr (NG == 2 && R_LAT == 192) {
       // NT=256, NV_HALF=8, NVEC=2: 512 uint4s / 256 threads = 2 exact (1 token per thread, 0 divergence!)
       const int tok = tid >> 3, ch = tid & 7;
       rbuf[0] = load_one(tok0, poff, false, tok, ch);
       rbuf[1] = load_one(tok0, poff, true, tok, ch);
-    } else {
+    } else if constexpr (NG == 2 && R_LAT == 256) {
       // NG == 2 && R_LAT == 256: NT=256, NV_HALF=10, NVEC=3 (256 k + 256 v + 64 k [warps 0..1] + 64 v [warps 2..3])
       const int tok_ = tid / 10, ch_ = tid % 10;
       rbuf[0] = load_one(tok0, poff, false, tok_, ch_);
@@ -688,6 +703,14 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
         const int i2 = 256 + (tid & 63);
         rbuf[2] = load_one(tok0, poff, v2, i2 / 10, i2 % 10);
       }
+    } else {
+      // NG == 2 && R_LAT == 320: NT=256, NV_HALF=12, NVEC=3 (256 k + 256 v + 128 k [warps 0..3] + 128 v [warps 4..7])
+      const int tok_ = tid / 12, ch_ = tid % 12;
+      rbuf[0] = load_one(tok0, poff, false, tok_, ch_);
+      rbuf[1] = load_one(tok0, poff, true, tok_, ch_);
+      const bool v2 = (tid >= 128);
+      const int i2 = 256 + (tid & 127);
+      rbuf[2] = load_one(tok0, poff, v2, i2 / 12, i2 % 12);
     }
   };
 
@@ -724,11 +747,22 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
       store_one(true, tok0_, ch0, rbuf[2]);
       store_one(true, tok1_, ch1, rbuf[3]);
       store_one(v4, tok4, ch4, rbuf[4]);
+    } else if constexpr (NG == 1 && R_LAT == 320) {
+      const int i0 = tid, i1 = tid + 128, i2 = tid + 256;
+      const int t0_ = i0 / 12, c0_ = i0 % 12;
+      const int t1_ = i1 / 12, c1_ = i1 % 12;
+      const int t2_ = i2 / 12, c2_ = i2 % 12;
+      store_one(false, t0_, c0_, rbuf[0]);
+      store_one(false, t1_, c1_, rbuf[1]);
+      store_one(false, t2_, c2_, rbuf[2]);
+      store_one(true, t0_, c0_, rbuf[3]);
+      store_one(true, t1_, c1_, rbuf[4]);
+      store_one(true, t2_, c2_, rbuf[5]);
     } else if constexpr (NG == 2 && R_LAT == 192) {
       const int tok = tid >> 3, ch = tid & 7;
       store_one(false, tok, ch, rbuf[0]);
       store_one(true, tok, ch, rbuf[1]);
-    } else {
+    } else if constexpr (NG == 2 && R_LAT == 256) {
       const int tok_ = tid / 10, ch_ = tid % 10;
       store_one(false, tok_, ch_, rbuf[0]);
       store_one(true, tok_, ch_, rbuf[1]);
@@ -737,6 +771,13 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
         const int i2 = 256 + (tid & 63);
         store_one(v2, i2 / 10, i2 % 10, rbuf[2]);
       }
+    } else {
+      const int tok_ = tid / 12, ch_ = tid % 12;
+      store_one(false, tok_, ch_, rbuf[0]);
+      store_one(true, tok_, ch_, rbuf[1]);
+      const bool v2 = (tid >= 128);
+      const int i2 = 256 + (tid & 127);
+      store_one(v2, i2 / 12, i2 % 12, rbuf[2]);
     }
   };
 
@@ -780,11 +821,11 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
   }
 
   // Output accumulators in latent space + online softmax state (for this set's RG_SET row groups)
-  float o[RG_SET][2][8];
+  float o[RG_SET][NJ][8];
 #pragma unroll
   for (int g = 0; g < RG_SET; g++)
 #pragma unroll
-    for (int j = 0; j < 2; j++)
+    for (int j = 0; j < NJ; j++)
 #pragma unroll
       for (int e = 0; e < 8; e++) o[g][j][e] = 0.f;
 
@@ -800,7 +841,8 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
   const int kw0 = wi * DK_W;
   const int col_w0 = (DV * wi) / 4 + 2 * qp + hi;
   const int col_w1 = (R_LAT == 192) ? ((DV * wi) / 4 + 8 + 2 * (qp & 1) + hi) : (col_w0 + 8);
-  const int half_tok = (qp >> 1) * 16;   // R_LAT == 192 split-K half offset: 0 for qp=0,1; 16 for qp=2,3
+  const int col_w2 = (DV * wi) / 4 + 16 + 2 * (qp & 1) + hi;   // R_LAT == 320 tail 16-col split-K
+  const int half_tok = (qp >> 1) * 16;   // split-K half offset: 0 for qp=0,1; 16 for qp=2,3
 
   // ===================================== MAIN TILE LOOP =====================================
   for (int t = t0; t < t1; t++) {
@@ -925,7 +967,7 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
     for (int g = 0; g < RG_SET; g++) {
       const float a0 = As[g * 8 + r0], a2 = As[g * 8 + r0 + 2];
 #pragma unroll
-      for (int j = 0; j < 2; j++)
+      for (int j = 0; j < NJ; j++)
 #pragma unroll
         for (int e = 0; e < 8; e++) o[g][j][e] *= (e & 2) ? a2 : a0;
     }
@@ -943,6 +985,31 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
           const uint2 a = *reinterpret_cast<const uint2*>(Ps + (g * 8 + arow) * PS + 4 * i);
           mma_rr(o[g][0], a.x, a.y, b00, b01);
           mma_rr(o[g][1], a.x, a.y, b10, b11);
+        }
+      }
+    } else if constexpr (R_LAT == 320) {
+      // R_LAT == 320 (80 dims/warp): j=0,1 cover 64 cols/warp (8 K-steps), j=2 covers 16 cols/warp split-K (4 K-steps)
+#pragma unroll
+      for (int i = 0; i < 8; i++) {
+        const uint32_t* tbase = Tbuf + (4 * i + l3) * TS_W;
+        unsigned b00, b01, b10, b11;
+        e4m3x4(tbase[col_w0], b00, b01);
+        e4m3x4(tbase[col_w1], b10, b11);
+#pragma unroll
+        for (int g = 0; g < RG_SET; g++) {
+          const uint2 a = *reinterpret_cast<const uint2*>(Ps + (g * 8 + arow) * PS + 4 * i);
+          mma_rr(o[g][0], a.x, a.y, b00, b01);
+          mma_rr(o[g][1], a.x, a.y, b10, b11);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        unsigned b0, b1;
+        e4m3x4(Tbuf[(half_tok + 4 * i + l3) * TS_W + col_w2], b0, b1);
+#pragma unroll
+        for (int g = 0; g < RG_SET; g++) {
+          const uint2 a = *reinterpret_cast<const uint2*>(Ps + (g * 8 + arow) * PS + half_tok + 4 * i);
+          mma_rr(o[g][2], a.x, a.y, b0, b1);
         }
       }
     } else {
@@ -973,12 +1040,13 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
     __syncthreads();
   }
 
-  // R_LAT == 192: reduce split-K halves of j=1 across quadpairs (qp=0 <-> qp=2, qp=1 <-> qp=3 => lane xor 8)
-  if constexpr (R_LAT == 192) {
+  // R_LAT in {192, 320}: reduce split-K halves of tail j across quadpairs (qp=0 <-> qp=2, qp=1 <-> qp=3 => lane xor 8)
+  if constexpr (R_LAT == 192 || R_LAT == 320) {
+    constexpr int J_TAIL = (R_LAT == 192) ? 1 : 2;
 #pragma unroll
     for (int g = 0; g < RG_SET; g++)
 #pragma unroll
-      for (int e = 0; e < 8; e++) o[g][1][e] += __shfl_xor_sync(0xffffffffu, o[g][1][e], 8);
+      for (int e = 0; e < 8; e++) o[g][J_TAIL][e] += __shfl_xor_sync(0xffffffffu, o[g][J_TAIL][e], 8);
   }
 
   // Reduce row sums l across the 8 lanes sharing each row and store (m, l) into ML (aliases dead Tbuf)
@@ -1015,8 +1083,8 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
           const float f = (l > 0.f) ? (vsc / l) : 0.f;
           __half* ob = out + orow(row) * R_LAT;
 #pragma unroll
-          for (int j = 0; j < 2; j++) {
-            if (R_LAT == 256 || j == 0 || qp < 2) {
+          for (int j = 0; j < NJ; j++) {
+            if (R_LAT == 256 || j < NJ - 1 || qp < 2) {
               const int dlo = DV * wi + 32 * j + 8 * qp + c0;
               st_h2_safe(ob + dlo, __floats2half2_rn(o[g][j][2 * sr] * f, o[g][j][2 * sr + 1] * f), out_aligned4);
               st_h2_safe(ob + dlo + 4, __floats2half2_rn(o[g][j][4 + 2 * sr] * f, o[g][j][5 + 2 * sr] * f),
@@ -1047,8 +1115,8 @@ k_gla(const __half* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_
       const int row = roff + g * 8 + r0 + 2 * sr;
       if (row < NR) {
 #pragma unroll
-        for (int j = 0; j < 2; j++) {
-          if (R_LAT == 256 || j == 0 || qp < 2) {
+        for (int j = 0; j < NJ; j++) {
+          if (R_LAT == 256 || j < NJ - 1 || qp < 2) {
             const int dlo = DV * wi + 32 * j + 8 * qp + c0;
             __stcg(reinterpret_cast<float2*>(pob + row * R_LAT + dlo),
                    make_float2(o[g][j][2 * sr], o[g][j][2 * sr + 1]));
@@ -1123,9 +1191,13 @@ k_comb(const float* __restrict__ po, const float* __restrict__ pml, const int* _
 // =================================================================================================
 struct DevCaps {
   int sms = 0;
-  int cap[2][4] = {};   // [r_idx: 0=192, 1=256][cfg: 0..3] = occ_fus * sms
-  int occ[2][4] = {};   // [r_idx: 0=192, 1=256][cfg: 0..3] = occ_sep
+  int cap[3][4] = {};   // [r_idx: 0=192, 1=256, 2=320][cfg: 0..3] = occ_fus * sms
+  int occ[3][4] = {};   // [r_idx: 0=192, 1=256, 2=320][cfg: 0..3] = occ_sep
 };
+
+inline int r_lat_to_idx(int64_t R_LAT) {
+  return (R_LAT == 192) ? 0 : ((R_LAT == 256) ? 1 : 2);
+}
 
 std::once_flag g_dev_once[MAX_DEVS];
 std::atomic<bool> g_dev_ready[MAX_DEVS] = {};
@@ -1190,19 +1262,26 @@ void ensure_init(int dev, cudaStream_t st = nullptr) {
     init_one<256, 1, 2>(dev, 1, 1);
     init_one<256, 2, 2>(dev, 1, 2);
     init_one<256, 3, 2>(dev, 1, 3);
+    init_one<320, 1, 1>(dev, 2, 0);
+    init_one<320, 1, 2>(dev, 2, 1);
+    init_one<320, 2, 2>(dev, 2, 2);
+    init_one<320, 3, 2>(dev, 2, 3);
     TORCH_CHECK(cudaFuncSetAttribute(k_comb<192, 256>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024) ==
                     cudaSuccess,
                 "attn_gla_mq: k_comb<192> attribute failed");
     TORCH_CHECK(cudaFuncSetAttribute(k_comb<256, 256>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024) ==
                     cudaSuccess,
                 "attn_gla_mq: k_comb<256> attribute failed");
+    TORCH_CHECK(cudaFuncSetAttribute(k_comb<320, 256>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024) ==
+                    cudaSuccess,
+                "attn_gla_mq: k_comb<320> attribute failed");
     g_dev_ready[dev].store(true, std::memory_order_release);
   });
 }
 
 inline int plan_splits_dev(int dev, int64_t bh, int64_t S, int64_t R_LAT, int64_t Q, int64_t sep = 1,
                            cudaStream_t st = nullptr) {
-  TORCH_CHECK(R_LAT == 192 || R_LAT == 256, "attn_gla_mq: R_LAT must be 192 or 256, got ", R_LAT);
+  TORCH_CHECK(R_LAT == 192 || R_LAT == 256 || R_LAT == 320, "attn_gla_mq: R_LAT must be 192, 256, or 320, got ", R_LAT);
   TORCH_CHECK(Q >= 1 && Q <= QMAX, "attn_gla_mq: Q must be in 1..8, got ", Q);
   TORCH_CHECK(bh >= 0, "attn_gla_mq: bh must be >= 0");
   TORCH_CHECK(sep == 0 || sep == 1, "attn_gla_mq: sep must be 0 or 1");
@@ -1211,7 +1290,7 @@ inline int plan_splits_dev(int dev, int64_t bh, int64_t S, int64_t R_LAT, int64_
   // 1-resident-wave cap is required ONLY for sep == 0 (in-kernel barrier); sep == 1 allows up to SMAX splits
   // (bounded only by k_comb's 96 KiB SMEM, which holds for all S <= 128, Q <= 8).
   if (sep == 0 && s > 1 && bh > 0) {
-    const int r_idx = (R_LAT == 192) ? 0 : 1;
+    const int r_idx = r_lat_to_idx(R_LAT);
     const int cfg = cfg_for_q(Q);
     const int cap = g_dev_caps[dev].cap[r_idx][cfg];
     if (bh * (int64_t)s > (int64_t)cap) {
@@ -1671,9 +1750,9 @@ k_gla_prep_route_a(const __half* __restrict__ qckr, int64_t stride_qckr, const v
     st_h2_safe(q_cat_h + col, __floats2half2_rn(acc0, acc1), qcat_al4);
   } else {
     __half* c_sm = reinterpret_cast<__half*>(sm_raw);
-    __half* kr_sm = reinterpret_cast<__half*>(sm_raw + 512);
-    float* wsum = reinterpret_cast<float*>(sm_raw + 640);
-    float* inv_rms_sm = reinterpret_cast<float*>(sm_raw + 664);
+    __half* kr_sm = reinterpret_cast<__half*>(sm_raw + R_LAT * 2);
+    float* wsum = reinterpret_cast<float*>(sm_raw + R_LAT * 2 + 128);
+    float* inv_rms_sm = reinterpret_cast<float*>(sm_raw + R_LAT * 2 + 152);
     kv_prep_and_cache_write<R_LAT, SLOT64, POS64, false>(
         qckr, stride_qckr, pos_ptr, pos_planes, pos_row_stride, pos_col_stride, kw_rope_perm, w_k_up_raw, cs_cache,
         cache_rows, slot_ptr, kc, vc, nullptr, nullptr, n, page_size, max_slots, kb, kt, vb, vt, eps_f, inv_scale,
@@ -1695,8 +1774,9 @@ k_gla_prep_prefill(const __half* __restrict__ qckr, int64_t stride_qckr, const v
                    int page_size, int64_t max_slots, int64_t kb, int64_t kt, int64_t vb, int64_t vt,
                    float eps_f, float inv_scale, bool qckr_al16, bool qckr_al4, bool qfull_al16, bool qfull_al4,
                    bool k_aligned4, bool v_aligned4) {
-  // Shared memory: Q-block needs q_rot[6][64] = 768 B; KV-block needs 668 B
-  __shared__ __align__(16) uint8_t sm_raw[NQ * 64 * 2];
+  // Shared memory: Q-block needs q_rot[6][64] = 768 B; KV-block needs R_LAT*2 + 160 B (<= 800 B for R_LAT=320)
+  constexpr int SM_BYTES = (NQ * 64 * 2 > R_LAT * 2 + 160) ? (NQ * 64 * 2) : (R_LAT * 2 + 160);
+  __shared__ __align__(16) uint8_t sm_raw[SM_BYTES];
 
   const int64_t n = (int64_t)blockIdx.x;
   if (blockIdx.y == 0) {
@@ -1751,9 +1831,9 @@ k_gla_prep_prefill(const __half* __restrict__ qckr, int64_t stride_qckr, const v
     }
   } else {
     __half* c_sm = reinterpret_cast<__half*>(sm_raw);
-    __half* kr_sm = reinterpret_cast<__half*>(sm_raw + 512);
-    float* wsum = reinterpret_cast<float*>(sm_raw + 640);
-    float* inv_rms_sm = reinterpret_cast<float*>(sm_raw + 664);
+    __half* kr_sm = reinterpret_cast<__half*>(sm_raw + R_LAT * 2);
+    float* wsum = reinterpret_cast<float*>(sm_raw + R_LAT * 2 + 128);
+    float* inv_rms_sm = reinterpret_cast<float*>(sm_raw + R_LAT * 2 + 152);
     kv_prep_and_cache_write<R_LAT, SLOT64, POS64, true>(
         qckr, stride_qckr, pos_ptr, pos_planes, pos_row_stride, pos_col_stride, kw_rope_perm, w_k_up_raw, cs_cache,
         cache_rows, slot_ptr, kc, vc, k_rot_out, inv_rms_out, n, page_size, max_slots, kb, kt, vb, vt, eps_f, inv_scale,
@@ -1769,7 +1849,7 @@ __global__ void __launch_bounds__(192)
 k_gla_vup_gate(const __half* __restrict__ o_lat, const __half* __restrict__ w_v_up_cm,
                const __half* __restrict__ qckr, int64_t stride_qckr, __half* __restrict__ out,
                bool olat_al16, bool olat_al4, bool wv_al4, bool qckr_al4, bool out_al4) {
-  constexpr int O_VEC = R_LAT / 8;   // 24 (192) or 32 (256)
+  constexpr int O_VEC = R_LAT / 8;   // 24 (192), 32 (256), or 40 (320)
   __shared__ __align__(16) uint8_t sm_raw[NQ * R_LAT * 2];
   __half* o_sm = reinterpret_cast<__half*>(sm_raw);
 
@@ -1778,9 +1858,9 @@ k_gla_vup_gate(const __half* __restrict__ o_lat, const __half* __restrict__ w_v_
   const int lane = threadIdx.x & 31;
   __half* o_sm_h = o_sm + h * R_LAT;
 
-  if (lane < O_VEC) {
-    const uint4 v = ldg16_h_safe(o_lat + (n * NQ + h) * R_LAT + lane * 8, olat_al16, olat_al4);
-    *reinterpret_cast<uint4*>(o_sm_h + lane * 8) = v;
+  for (int v_i = lane; v_i < O_VEC; v_i += 32) {
+    const uint4 v = ldg16_h_safe(o_lat + (n * NQ + h) * R_LAT + v_i * 8, olat_al16, olat_al4);
+    *reinterpret_cast<uint4*>(o_sm_h + v_i * 8) = v;
   }
   __syncwarp(0xffffffffu);
 
@@ -1855,16 +1935,17 @@ std::tuple<int64_t, int64_t> gla_workspace(int64_t bh, int64_t S, int64_t R_LAT,
 }
 
 std::tuple<int64_t, int64_t> gla_smem_and_occ(int64_t R_LAT, int64_t Q, int64_t dev_idx) {
-  TORCH_CHECK(R_LAT == 192 || R_LAT == 256, "attn_gla_mq: R_LAT must be 192 or 256");
+  TORCH_CHECK(R_LAT == 192 || R_LAT == 256 || R_LAT == 320, "attn_gla_mq: R_LAT must be 192, 256, or 320");
   TORCH_CHECK(Q >= 1 && Q <= QMAX, "attn_gla_mq: Q must be in 1..8");
   int dev = (int)dev_idx;
   if (dev < 0) TORCH_CHECK(cudaGetDevice(&dev) == cudaSuccess);
   ensure_init(dev, at::cuda::getCurrentCUDAStream(dev));
-  const int r_idx = (R_LAT == 192) ? 0 : 1;
+  const int r_idx = r_lat_to_idx(R_LAT);
   const int cfg = cfg_for_q(Q);
-  static constexpr int smems[2][4] = {
+  static constexpr int smems[3][4] = {
       {GLA<192, 1, 1>::MAIN, GLA<192, 1, 2>::MAIN, GLA<192, 2, 2>::MAIN, GLA<192, 3, 2>::MAIN},
       {GLA<256, 1, 1>::MAIN, GLA<256, 1, 2>::MAIN, GLA<256, 2, 2>::MAIN, GLA<256, 3, 2>::MAIN},
+      {GLA<320, 1, 1>::MAIN, GLA<320, 1, 2>::MAIN, GLA<320, 2, 2>::MAIN, GLA<320, 3, 2>::MAIN},
   };
   return {smems[r_idx][cfg], g_dev_caps[dev].occ[r_idx][cfg]};
 }
@@ -1888,7 +1969,8 @@ void gla_cache_write(torch::Tensor c, torch::Tensor k_rope, torch::Tensor inv_rm
   const int64_t page_size = k_cache.size(1);
   const int64_t Hkv = k_cache.size(2);
   const int64_t HALF_B = k_cache.size(3);
-  TORCH_CHECK(HALF_B == 128 || HALF_B == 160, "gla_cache_write: cache head_size must be 128 or 160, got ", HALF_B);
+  TORCH_CHECK(HALF_B == 128 || HALF_B == 160 || HALF_B == 192,
+              "gla_cache_write: cache head_size must be 128, 160, or 192, got ", HALF_B);
   TORCH_CHECK(page_size >= 1 && Hkv >= 1, "gla_cache_write: page_size and Hkv must be >= 1");
   const int64_t R_LAT = HALF_B * 2 - 64;
 
@@ -1957,11 +2039,16 @@ void gla_cache_write(torch::Tensor c, torch::Tensor k_rope, torch::Tensor inv_rm
     else if (slot64 && inv_fp16) LAUNCH_CW(192, true, true);
     else if (!slot64 && !inv_fp16) LAUNCH_CW(192, false, false);
     else LAUNCH_CW(192, false, true);
-  } else {
+  } else if (R_LAT == 256) {
     if (slot64 && !inv_fp16) LAUNCH_CW(256, true, false);
     else if (slot64 && inv_fp16) LAUNCH_CW(256, true, true);
     else if (!slot64 && !inv_fp16) LAUNCH_CW(256, false, false);
     else LAUNCH_CW(256, false, true);
+  } else {
+    if (slot64 && !inv_fp16) LAUNCH_CW(320, true, false);
+    else if (slot64 && inv_fp16) LAUNCH_CW(320, true, true);
+    else if (!slot64 && !inv_fp16) LAUNCH_CW(320, false, false);
+    else LAUNCH_CW(320, false, true);
   }
 #undef LAUNCH_CW
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "gla_cache_write: kernel launch failed");
@@ -1988,7 +2075,8 @@ void gla_gather_dequant(torch::Tensor k_cache, torch::Tensor v_cache, torch::Ten
   const int64_t page_size = k_cache.size(1);
   const int64_t Hkv = k_cache.size(2);
   const int64_t HALF_B = k_cache.size(3);
-  TORCH_CHECK(HALF_B == 128 || HALF_B == 160, "gla_gather_dequant: cache head_size must be 128 or 160");
+  TORCH_CHECK(HALF_B == 128 || HALF_B == 160 || HALF_B == 192,
+              "gla_gather_dequant: cache head_size must be 128, 160, or 192");
   TORCH_CHECK(page_size >= 1 && Hkv >= 1, "gla_gather_dequant: page_size and Hkv must be >= 1");
   const int64_t R_LAT = HALF_B * 2 - 64;
 
@@ -2057,8 +2145,14 @@ void gla_gather_dequant(torch::Tensor k_cache, torch::Tensor v_cache, torch::Ten
         seq_lens.data_ptr<int>(), cu_seq_lens.data_ptr<int>(), oc_ptr, okr_ptr, out_inv_rms.data_ptr<float>(), (int)B,
         total_kv, (int)Hkv, (int)page_size, (int)num_blocks, kb, kt, kh, vb, vt, vh, vsc, k_al4, v_al4, oc_al4,
         okr_al4);
-  } else {
+  } else if (R_LAT == 256) {
     k_gla_gather_dequant<256><<<grid, 128, 0, st>>>(
+        kc_ptr, vc_ptr, block_table.data_ptr<int>(), (int)block_table.stride(0), (int)block_table.size(1),
+        seq_lens.data_ptr<int>(), cu_seq_lens.data_ptr<int>(), oc_ptr, okr_ptr, out_inv_rms.data_ptr<float>(), (int)B,
+        total_kv, (int)Hkv, (int)page_size, (int)num_blocks, kb, kt, kh, vb, vt, vh, vsc, k_al4, v_al4, oc_al4,
+        okr_al4);
+  } else {
+    k_gla_gather_dequant<320><<<grid, 128, 0, st>>>(
         kc_ptr, vc_ptr, block_table.data_ptr<int>(), (int)block_table.stride(0), (int)block_table.size(1),
         seq_lens.data_ptr<int>(), cu_seq_lens.data_ptr<int>(), oc_ptr, okr_ptr, out_inv_rms.data_ptr<float>(), (int)B,
         total_kv, (int)Hkv, (int)page_size, (int)num_blocks, kb, kt, kh, vb, vt, vh, vsc, k_al4, v_al4, oc_al4,
@@ -2085,7 +2179,8 @@ void attn_gla_mq(torch::Tensor q_cat, torch::Tensor k_cache, torch::Tensor v_cac
   const int64_t page_size = k_cache.size(1);
   const int64_t Hkv = k_cache.size(2);
   const int64_t HALF_B = k_cache.size(3);
-  TORCH_CHECK(HALF_B == 128 || HALF_B == 160, "attn_gla_mq: cache head_size must be 128 or 160, got ", HALF_B);
+  TORCH_CHECK(HALF_B == 128 || HALF_B == 160 || HALF_B == 192,
+              "attn_gla_mq: cache head_size must be 128, 160, or 192, got ", HALF_B);
   TORCH_CHECK(page_size >= 1 && Hkv >= 1 && Hkv <= 65535, "attn_gla_mq: invalid page_size or Hkv");
   const int64_t ROW_B = HALF_B * 2;
   const int64_t R_LAT = ROW_B - 64;
@@ -2153,8 +2248,11 @@ void attn_gla_mq(torch::Tensor q_cat, torch::Tensor k_cache, torch::Tensor v_cac
   if (R_LAT == 192) {
     dispatch_cfg<192>(cfg, q_cat, k_cache, v_cache, block_table, seq_lens, out_lat, lse_ptr, po, pml, cnt, (int)Q,
                       S_eff, (int)min_tiles, (int)sep, sl2, vsc, st);
-  } else {
+  } else if (R_LAT == 256) {
     dispatch_cfg<256>(cfg, q_cat, k_cache, v_cache, block_table, seq_lens, out_lat, lse_ptr, po, pml, cnt, (int)Q,
+                      S_eff, (int)min_tiles, (int)sep, sl2, vsc, st);
+  } else {
+    dispatch_cfg<320>(cfg, q_cat, k_cache, v_cache, block_table, seq_lens, out_lat, lse_ptr, po, pml, cnt, (int)Q,
                       S_eff, (int)min_tiles, (int)sep, sl2, vsc, st);
   }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "attn_gla_mq: kernel launch failed");
@@ -2197,7 +2295,8 @@ void gla_prep_route_a(torch::Tensor qckr, torch::Tensor positions, torch::Tensor
   const int64_t page_size = k_cache.size(1);
   const int64_t Hkv = k_cache.size(2);
   const int64_t HALF_B = k_cache.size(3);
-  TORCH_CHECK(HALF_B == 128 || HALF_B == 160, "gla_prep_route_a: cache head_size must be 128 or 160, got ", HALF_B);
+  TORCH_CHECK(HALF_B == 128 || HALF_B == 160 || HALF_B == 192,
+              "gla_prep_route_a: cache head_size must be 128, 160, or 192, got ", HALF_B);
   TORCH_CHECK(page_size >= 1 && page_size <= INT_MAX && Hkv == 1,
               "gla_prep_route_a: require page_size in [1, INT_MAX] and Hkv == 1");
   validate_kv_caches_disjoint(k_cache, v_cache, "gla_prep_route_a");
@@ -2318,11 +2417,16 @@ void gla_prep_route_a(torch::Tensor qckr, torch::Tensor positions, torch::Tensor
     else if (slot64 && !pos64) LAUNCH_PRA(192, true, false);
     else if (!slot64 && pos64) LAUNCH_PRA(192, false, true);
     else LAUNCH_PRA(192, false, false);
-  } else {
+  } else if (R_LAT == 256) {
     if (slot64 && pos64) LAUNCH_PRA(256, true, true);
     else if (slot64 && !pos64) LAUNCH_PRA(256, true, false);
     else if (!slot64 && pos64) LAUNCH_PRA(256, false, true);
     else LAUNCH_PRA(256, false, false);
+  } else {
+    if (slot64 && pos64) LAUNCH_PRA(320, true, true);
+    else if (slot64 && !pos64) LAUNCH_PRA(320, true, false);
+    else if (!slot64 && pos64) LAUNCH_PRA(320, false, true);
+    else LAUNCH_PRA(320, false, false);
   }
 #undef LAUNCH_PRA
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "gla_prep_route_a: kernel launch failed");
@@ -2349,7 +2453,8 @@ void gla_prep_prefill(torch::Tensor qckr, torch::Tensor positions, torch::Tensor
   const int64_t page_size = k_cache.size(1);
   const int64_t Hkv = k_cache.size(2);
   const int64_t HALF_B = k_cache.size(3);
-  TORCH_CHECK(HALF_B == 128 || HALF_B == 160, "gla_prep_prefill: cache head_size must be 128 or 160, got ", HALF_B);
+  TORCH_CHECK(HALF_B == 128 || HALF_B == 160 || HALF_B == 192,
+              "gla_prep_prefill: cache head_size must be 128, 160, or 192, got ", HALF_B);
   TORCH_CHECK(page_size >= 1 && page_size <= INT_MAX && Hkv == 1,
               "gla_prep_prefill: require page_size in [1, INT_MAX] and Hkv == 1");
   validate_kv_caches_disjoint(k_cache, v_cache, "gla_prep_prefill");
@@ -2484,11 +2589,16 @@ void gla_prep_prefill(torch::Tensor qckr, torch::Tensor positions, torch::Tensor
     else if (slot64 && !pos64) LAUNCH_PPF(192, true, false);
     else if (!slot64 && pos64) LAUNCH_PPF(192, false, true);
     else LAUNCH_PPF(192, false, false);
-  } else {
+  } else if (R_LAT == 256) {
     if (slot64 && pos64) LAUNCH_PPF(256, true, true);
     else if (slot64 && !pos64) LAUNCH_PPF(256, true, false);
     else if (!slot64 && pos64) LAUNCH_PPF(256, false, true);
     else LAUNCH_PPF(256, false, false);
+  } else {
+    if (slot64 && pos64) LAUNCH_PPF(320, true, true);
+    else if (slot64 && !pos64) LAUNCH_PPF(320, true, false);
+    else if (!slot64 && pos64) LAUNCH_PPF(320, false, true);
+    else LAUNCH_PPF(320, false, false);
   }
 #undef LAUNCH_PPF
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "gla_prep_prefill: kernel launch failed");
@@ -2501,8 +2611,8 @@ void gla_vup_gate(torch::Tensor o_lat, torch::Tensor w_v_up_cm, torch::Tensor qc
               "gla_vup_gate: all tensors must be on the same CUDA device");
 
   TORCH_CHECK(o_lat.dtype() == torch::kHalf && o_lat.is_contiguous() && o_lat.dim() == 3 && o_lat.size(1) == NQ &&
-                  (o_lat.size(2) == 192 || o_lat.size(2) == 256),
-              "gla_vup_gate: o_lat must be [N, 6, 192|256] contiguous fp16");
+                  (o_lat.size(2) == 192 || o_lat.size(2) == 256 || o_lat.size(2) == 320),
+              "gla_vup_gate: o_lat must be [N, 6, 192|256|320] contiguous fp16");
   const int64_t N = o_lat.size(0);
   const int64_t R_LAT = o_lat.size(2);
   TORCH_CHECK(N <= INT_MAX, "gla_vup_gate: N exceeds INT_MAX");
@@ -2542,8 +2652,11 @@ void gla_vup_gate(torch::Tensor o_lat, torch::Tensor w_v_up_cm, torch::Tensor qc
   if (R_LAT == 192) {
     k_gla_vup_gate<192><<<grid, 192, 0, st>>>(olat_ptr, wv_ptr, qckr_ptr, stride_qckr, out_ptr, olat_al16, olat_al4,
                                               wv_al4, qckr_al4, out_al4);
-  } else {
+  } else if (R_LAT == 256) {
     k_gla_vup_gate<256><<<grid, 192, 0, st>>>(olat_ptr, wv_ptr, qckr_ptr, stride_qckr, out_ptr, olat_al16, olat_al4,
+                                              wv_al4, qckr_al4, out_al4);
+  } else {
+    k_gla_vup_gate<320><<<grid, 192, 0, st>>>(olat_ptr, wv_ptr, qckr_ptr, stride_qckr, out_ptr, olat_al16, olat_al4,
                                               wv_al4, qckr_al4, out_al4);
   }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "gla_vup_gate: kernel launch failed");

@@ -15,7 +15,8 @@ _WORKSPACES: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor]] = {
 _LINEAR_SLOTS: dict[tuple[str, int | None], torch.Tensor] = {}
 _EMPTY_F32_BY_DEV: dict[tuple[str, int | None], torch.Tensor] = {}
 _GLA_SAFETENSORS: Any = None
-_DEFAULT_SLOTS = 32768  # 32768 * 256 * 4 B ~= 32 MiB/GPU
+_GLA_LAT_DIM: int | None = None
+_DEFAULT_SLOTS = 32768  # 32768 * lat_dim * 4 B ~= 32..48 MiB/GPU
 
 
 def _ensure_cuda_in_path() -> None:
@@ -69,6 +70,22 @@ def get_gla_safetensors() -> Any:
 
         _GLA_SAFETENSORS = safe_open(path, framework="pt", device="cpu")
     return _GLA_SAFETENSORS
+
+
+def gla_lat_dim() -> int:
+    """Detect GLA latent dimension (256, 320, 352, or 384) from the active safetensors file."""
+    global _GLA_LAT_DIM
+    if _GLA_LAT_DIM is not None:
+        return _GLA_LAT_DIM
+    sf = get_gla_safetensors()
+    if sf is None:
+        return 256
+    t = sf.get_slice("l5_p0.w_down")
+    lat_d = int(t.get_shape()[-1])
+    if lat_d not in (256, 320, 352, 384):
+        raise ValueError(f"Unsupported Inkling GLA latent dim {lat_d}; expected one of (256, 320, 352, 384)")
+    _GLA_LAT_DIM = lat_d
+    return lat_d
 
 
 def _ext_dir() -> pathlib.Path:
@@ -125,12 +142,14 @@ def preallocate_gla_workspace(
     slots: int = _DEFAULT_SLOTS,
     max_tokens: int = 8192,
     device: torch.device | str | int | None = None,
+    lat_dim: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pre-allocate persistent D=256 split-KV workspace & linear slot buffer before CUDA graph capture."""
+    """Pre-allocate persistent split-KV workspace & linear slot buffer before CUDA graph capture."""
     dev = torch.device("cuda") if device is None else torch.device(device)
     if dev.type == "cuda" and dev.index is None:
         dev = torch.device("cuda", torch.cuda.current_device())
     key = (dev.type, dev.index)
+    ld = int(lat_dim) if lat_dim is not None else gla_lat_dim()
 
     ls = _LINEAR_SLOTS.get(key)
     if ls is None or ls.numel() < max_tokens:
@@ -140,17 +159,17 @@ def preallocate_gla_workspace(
             )
 
     cur = _WORKSPACES.get(key)
-    needed_o = slots * 256
+    needed_o = slots * ld
     needed_ml = slots * 2
     if cur is not None and cur[0].numel() >= needed_o and cur[1].numel() >= needed_ml:
         return cur
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
-            f"attn_rel_gla_cuda: split-KV workspace ({slots} slots) cannot be allocated inside "
+            f"attn_rel_gla_cuda: split-KV workspace ({slots} slots, lat_dim={ld}) cannot be allocated inside "
             f"CUDA graph capture; call preallocate_gla_workspace(slots>={slots}) before capture."
         )
     alloc_slots = max(slots, _DEFAULT_SLOTS)
-    o_part = torch.empty((alloc_slots * 256,), dtype=torch.float32, device=dev)
+    o_part = torch.empty((alloc_slots * ld,), dtype=torch.float32, device=dev)
     ml_part = torch.empty((alloc_slots * 2,), dtype=torch.float32, device=dev)
     _WORKSPACES[key] = (o_part, ml_part)
     return o_part, ml_part
@@ -245,7 +264,9 @@ def rel_gla_decode_attention_cuda(
     ext = load_attn_rel_gla_ext()
     if num_splits > 1:
         slots = T_total * 6 * num_splits
-        o_part, ml_part = preallocate_gla_workspace(slots=slots, device=q_lat.device)
+        o_part, ml_part = preallocate_gla_workspace(
+            slots=slots, device=q_lat.device, lat_dim=int(q_lat.shape[-1])
+        )
     else:
         empty = _get_empty_f32(q_lat.device)
         o_part, ml_part = empty, empty
@@ -299,4 +320,37 @@ def rel_gla_prefill_attention_cuda(
         int(max_query_len),
         int(num_actual_tokens),
         float(softmax_scale),
+    )
+
+
+def dfly2_gla_ctx_attn_cuda(
+    q_lat: torch.Tensor,
+    c_lo_cache: torch.Tensor,
+    c_hi_cache: torch.Tensor,
+    rel_all: torch.Tensor,
+    o_lat: torch.Tensor,
+    lse_out: torch.Tensor,
+    block_table: torch.Tensor,
+    ctx_len: torch.Tensor,
+    anchor_pos: torch.Tensor,
+    o_part: torch.Tensor,
+    ml_part: torch.Tensor,
+    softmax_scale: float,
+    num_splits: int,
+) -> None:
+    ext = load_attn_rel_gla_ext()
+    ext.dfly2_gla_ctx_attn_forward(
+        q_lat,
+        c_lo_cache.view(torch.uint8),
+        c_hi_cache.view(torch.uint8),
+        rel_all,
+        o_lat,
+        lse_out,
+        block_table,
+        ctx_len,
+        anchor_pos,
+        o_part,
+        ml_part,
+        float(softmax_scale),
+        int(num_splits),
     )

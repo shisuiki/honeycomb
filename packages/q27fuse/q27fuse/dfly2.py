@@ -612,7 +612,7 @@ class Q27DFly2Speculator(BaseSpeculator):
     def _ensure_kv_ready(self) -> None:
         if self._kv_ready:
             return
-        from . import attnv, gla, shortpf
+        from . import attnv, gla, k8v4, shortpf
         attnv.workspace(self.device, 1)
         dev_idx = self.device.index if self.device.index is not None else torch.cuda.current_device()
         if shortpf.SPF_FP8 and self.max_num_reqs * BLK >= 100:
@@ -624,6 +624,17 @@ class Q27DFly2Speculator(BaseSpeculator):
             for m in self.target_attn_mods:
                 if getattr(m, "_gla_active", False):
                     gla._ensure_runtime_buffers(m, self.device, torch.float16)
+        if any(getattr(m, "_k8v4_active", False) for m in self.target_attn_mods):
+            from vllm.v1.attention.backends.flash_v100 import kv_layout as _kv_layout
+            k8v4._ensure_workspace(self.device, 1)
+            for m in self.target_attn_mods:
+                if getattr(m, "_k8v4_active", False):
+                    k8v4._ensure_runtime_buffers(m, self.device)
+                    kv_raw = getattr(m.attn, "kv_cache", None)
+                    kv_t = kv_raw[0] if isinstance(kv_raw, (list, tuple)) and len(kv_raw) > 0 else kv_raw
+                    if isinstance(kv_t, torch.Tensor) and kv_t.numel() > 0:
+                        kc, _ = _kv_layout.split_paged_kv_cache(kv_t)
+                        k8v4._ensure_exact_pool(m, kc, self.max_num_reqs)
         self._kv_ready = True
 
     def _run_target_kv_attn(
@@ -683,6 +694,19 @@ class Q27DFly2Speculator(BaseSpeculator):
                 SCALE, float(m._gla_kv_scale), Q, s_req, 1, sep, lse_out,
             )
             return o_lat, m._gla_v_up_cm
+
+        if getattr(m, "_k8v4_active", False):
+            from . import k8v4
+            k8v4._ensure_exact_pool(m, k_cache, self.max_num_reqs)
+            po, pml = k8v4._ensure_workspace(self.device, 1)[:2]
+            s_req = k8v4._pick_splits(B, Q)
+            k8v4.k8v4_ext().attn_k8v4_mq(
+                q, k_cache, v_cache, bt, lens, out_exact, po, pml,
+                SCALE, float(m.attn._k_scale_float), float(m.attn._v_scale_float),
+                Q, s_req, 1, bool(m._k8v4_h32),
+                None, lse_out, m._k8v4_exact_map, m._k8v4_exact_sig, m._k8v4_exact_v,
+            )
+            return out_exact, None
 
         from . import attnv
         po, pml, cnt = attnv.workspace(self.device, 1)

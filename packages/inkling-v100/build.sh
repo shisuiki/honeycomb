@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AOT-build all 13 inkling_v100 Volta (sm_70) CUDA extensions.
+# AOT-build all 14 inkling_v100 Volta (sm_70) CUDA extensions.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 EXT_DIR="${1:-${INKLING_V100_EXT_DIR:-$SCRIPT_DIR/inkling_v100/_ext}}"
@@ -24,6 +24,7 @@ from inkling_v100.ops import (
     attn_rel_dec2_cuda,
     attn_rel_dec_cuda,
     attn_rel_gla_cuda,
+    attn_rel_k8v4_cuda,
     attn_rel_pf_cuda,
     attn_rel_pf_wmma_cuda,
     dfly2_ops_cuda,
@@ -46,6 +47,7 @@ exts = [
     ("attn_rel_dec2", attn_rel_dec2_cuda.load_attn_rel_dec2_ext),
     ("attn_rel_dec", attn_rel_dec_cuda.load_attn_rel_dec_ext),
     ("attn_rel_gla", attn_rel_gla_cuda.load_attn_rel_gla_ext),
+    ("attn_rel_k8v4", attn_rel_k8v4_cuda.load_attn_rel_k8v4_ext),
     ("mlp_mxfp8_moe", mxfp8_moe_cuda.load_mxfp8_moe_ext),
     ("ep4_route", ep4_route_cuda.load_ep4_route_ext),
     ("loop_blend", loop_blend_cuda.load_loop_blend_ext),

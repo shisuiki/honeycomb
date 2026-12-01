@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 
@@ -208,14 +209,24 @@ EXTRA_CALIB_TEXTS = [
 ALL_CALIB_TEXTS = BASE_CALIB + EXTRA_CALIB_TEXTS
 
 
+def _make_dct_orth(n: int) -> torch.Tensor:
+    k = torch.arange(n, dtype=torch.float64).unsqueeze(1)
+    i = torch.arange(n, dtype=torch.float64).unsqueeze(0)
+    c = torch.cos(math.pi * (i + 0.5) * k / n)
+    c[0] *= math.sqrt(1.0 / n)
+    c[1:] *= math.sqrt(2.0 / n)
+    return c
+
+
 def fit_single_group_qo(
     X: torch.Tensor,
     cq_pair: list[torch.Tensor],
     mv_pair: tuple[torch.Tensor, torch.Tensor],
     rank: int,
-    reg: float = 1e-4,
+    reg: float = 1e-2,
+    use_dct: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float]:
-    """Fit Q/O-weighted SVD for one TP rank (512 -> rank -> 512) and fold static FP8 scale."""
+    """Fit damped Q/O-weighted SVD for one TP rank (512 -> rank -> 512), equalize via DCT-II, and fold FP8 scale."""
     hd = 128
     blocks_m, blocks_inv = [], []
     for sub in range(2):
@@ -242,6 +253,11 @@ def fit_single_group_qo(
 
     w_down_f64 = M.t() @ Vr.t()      # [512, r]
     w_up_f64 = Vr @ Minv.t()         # [r, 512]
+
+    if use_dct:
+        R = _make_dct_orth(rank)
+        w_down_f64 = w_down_f64 @ R.t()
+        w_up_f64 = R @ w_up_f64
 
     # Calibrate static FP8 latent scale with generous headroom (absmax <= 300 inside +-448)
     lat_cal = (X @ w_down_f64).abs().amax().item()
@@ -295,6 +311,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model-dir", required=True, help="Path to Inkling-2-Mini checkpoint")
     ap.add_argument("--out", default="./inkling2_gla_g4_r256.safetensors", help="Output GLA safetensors path")
+    ap.add_argument("--rank", type=int, default=256, choices=(256, 320, 352, 384),
+                    help="GLA-g4 latent dimension per TP group (256=2.0x, 320=1.60x, 352=1.45x, 384=1.33x)")
+    ap.add_argument("--reg", type=float, default=1e-2,
+                    help="Ridge damping for Q/O covariance Cholesky (default: 1e-2)")
+    ap.add_argument("--no-dct", action="store_true",
+                    help="Disable DCT-II orthogonal latent variance equalization")
     ap.add_argument("--fp8-path", default="", help="Optional offline FP8 dense safetensors path")
     ap.add_argument("--eval-out", default="", help="Optional JSON path to save 4-combo FP32 oracle metrics")
     ap.add_argument("--skip-eval", action="store_true", help="Skip 4-combo FP32 oracle validation after fitting")
@@ -322,9 +344,10 @@ def main() -> None:
         calib_ids, cfg, ws_p3, fp8_kv=True, fp16_compute=True, record_global_gla_stats=gla_stats
     )
 
-    print("[2/5] Fitting Q/O-weighted GLA-g4 (r=256) per-visit + shared ELR FP16 folded projectors...")
-    rank = 256
-    reg = 1e-4
+    rank = int(args.rank)
+    reg = float(args.reg)
+    use_dct = not args.no_dct
+    print(f"[2/5] Fitting Q/O-weighted GLA-g4 (r={rank}, reg={reg:g}, dct={int(use_dct)}) per-visit + shared ELR FP16 folded projectors...")
     tensors: dict[str, torch.Tensor] = {}
     max_fp16_abs = 0.0
     tails_std, tails_elr = [], []
@@ -335,7 +358,9 @@ def main() -> None:
         wds, ukts, uvs = [], [], []
         for g in range(4):
             X = torch.cat(rec["kv_list"][g], dim=0)
-            wd, ukt, uv, tail_e, mw = fit_single_group_qo(X, rec["cq_sum"][g], rec["mv"][g], rank, reg=reg)
+            wd, ukt, uv, tail_e, mw = fit_single_group_qo(
+                X, rec["cq_sum"][g], rec["mv"][g], rank, reg=reg, use_dct=use_dct
+            )
             wds.append(wd)
             ukts.append(ukt)
             uvs.append(uv)
@@ -357,7 +382,9 @@ def main() -> None:
                 for sub in range(2)
             ]
             # W_O is identical across passes for a given physical layer
-            wd, ukt, uv, tail_e, mw = fit_single_group_qo(X_p2, cq_comb, rec_p2["mv"][g], rank, reg=reg)
+            wd, ukt, uv, tail_e, mw = fit_single_group_qo(
+                X_p2, cq_comb, rec_p2["mv"][g], rank, reg=reg, use_dct=use_dct
+            )
             wds.append(wd)
             ukts.append(ukt)
             uvs.append(uv)

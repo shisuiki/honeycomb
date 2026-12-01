@@ -69,6 +69,7 @@ from .ops.attn_rel_gla_cuda import (
     gla_gate_epilogue_cuda,
     gla_global_enabled,
     gla_global_path,
+    gla_lat_dim,
     gla_pack_q_cuda,
     gla_scatter_fp8_cuda,
     load_attn_rel_gla_ext,
@@ -76,6 +77,20 @@ from .ops.attn_rel_gla_cuda import (
     preallocate_gla_workspace,
     rel_gla_decode_attention_cuda,
     rel_gla_prefill_attention_cuda,
+)
+from .ops.attn_rel_k8v4_cuda import (
+    HALF_B as K8V4_HALF_B,
+    ensure_exact_pool as ensure_k8v4_exact_pool,
+    get_k8v4_linear_slots,
+    k8v4_global_enabled,
+    k8v4_h32_enabled,
+    k8v4_recent_cfg,
+    k8v4_scatter_write_cuda,
+    k8v4_sinks_cfg,
+    load_attn_rel_k8v4_ext,
+    register_k8v4_owner,
+    rel_k8v4_decode_attention_cuda,
+    rel_k8v4_prefill_wmma_cuda,
 )
 from .ops.attn_rel_pf_cuda import (
     load_attn_rel_pf_ext,
@@ -196,11 +211,11 @@ class Inkling2AttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int]:
-        return [16, 32, 64, 128, 256]
+        return [16, 32, 48, 64, 80, 96, 128, 160, 176, 192, 256]
 
     @classmethod
     def supports_head_size(cls, head_size: int) -> bool:
-        return head_size in (64, 128, 256)
+        return head_size in (64, 100, 128, 160, 176, 192, 256)
 
     @classmethod
     def supports_dtype(cls, dtype: torch.dtype) -> bool:
@@ -226,16 +241,34 @@ def _make_kv_cache_spec(
     )
     if kv_dtype == torch.bfloat16:
         kv_dtype = torch.float16
+    bs = vllm_config.cache_config.block_size
+    # Align local SWA (512 B/tok, power-of-2 block_size) and compressed global KV page bytes
+    # so vLLM's unified hybrid pool realizes real global KV capacity gains (<6% trailing pad).
+    if kv_dtype in (torch.uint8, torch.float8_e4m3fn):
+        if k8v4_global_enabled():
+            # 64 * 512 B = 32,768 B (local) vs 80 * 400 B = 32,000 B (global K8V4 -> 1.25x, lcm=320)
+            bs = 64 if sliding_window is not None else 80
+        elif gla_global_enabled():
+            ld = gla_lat_dim()
+            if ld == 320:
+                # 32 * 512 B = 16,384 B vs 48 * 320 B = 15,360 B (1.50x, lcm=96)
+                bs = 32 if sliding_window is not None else 48
+            elif ld == 352:
+                # 128 * 512 B = 65,536 B vs 176 * 352 B = 61,952 B (1.375x)
+                bs = 128 if sliding_window is not None else 176
+            elif ld == 384:
+                # 64 * 512 B = 32,768 B vs 80 * 384 B = 30,720 B (1.25x, lcm=320)
+                bs = 64 if sliding_window is not None else 80
     if sliding_window is not None:
         return SlidingWindowSpec(
-            block_size=vllm_config.cache_config.block_size,
+            block_size=bs,
             num_kv_heads=num_kv_heads,
             head_size=head_dim,
             dtype=kv_dtype,
             sliding_window=sliding_window,
         )
     return FullAttentionSpec(
-        block_size=vllm_config.cache_config.block_size,
+        block_size=bs,
         num_kv_heads=num_kv_heads,
         head_size=head_dim,
         dtype=kv_dtype,
@@ -382,29 +415,54 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
 
         # Optional composable global-KV lossy optimizations:
         #   - INKLING_ELR_GLOBAL_KV=1: ELR Last-Loop KV sharing on looped global layers (L11, L17)
-        #   - INKLING_GLA_GLOBAL=1 / INKLING_GLA_PATH=...: Post-prologue TP4 GLA-g4 (r=256, FP8)
+        #   - INKLING_GLA_GLOBAL=1 / INKLING_GLA_PATH=...: Post-prologue TP4 GLA-g4 (FP8)
+        #   - INKLING_K8V4=1: Global K8V4 paged KV (400 B/tok, 1.28x vs FP8; optional H32 + ExactVPool)
         self.elr_global_kv = (not is_local) and elr_global_kv_enabled()
         self.use_gla = (not is_local) and gla_global_enabled()
+        self.use_k8v4 = (not is_local) and k8v4_global_enabled()
+        if self.use_gla and self.use_k8v4:
+            raise ValueError("INKLING_GLA_PATH and INKLING_K8V4=1 are mutually exclusive")
         if self.use_gla:
             if not self.fp8_kv:
                 raise ValueError("INKLING_GLA_GLOBAL / INKLING_GLA_PATH requires --kv-cache-dtype fp8")
             if not (self.num_heads == 6 and self.num_kv_heads == 2 and self.head_dim == 128):
                 raise ValueError(
-                    f"Post-prologue GLA-g4 r=256 requires TP4 Inkling2 global shape "
+                    f"Post-prologue GLA-g4 requires TP4 Inkling2 global shape "
                     f"(num_heads=6, num_kv_heads=2, head_dim=128), got "
                     f"({self.num_heads}, {self.num_kv_heads}, {self.head_dim})"
                 )
+        if self.use_k8v4:
+            if not self.fp8_kv:
+                raise ValueError("INKLING_K8V4=1 requires --kv-cache-dtype fp8")
+            if not (self.num_heads == 6 and self.num_kv_heads == 2 and self.head_dim == 128):
+                raise ValueError(
+                    f"INKLING_K8V4=1 requires TP4 Inkling2 global shape "
+                    f"(num_heads=6, num_kv_heads=2, head_dim=128), got "
+                    f"({self.num_heads}, {self.num_kv_heads}, {self.head_dim})"
+                )
+        self._k8v4_h32 = k8v4_h32_enabled() if self.use_k8v4 else False
+        self._k8v4_sinks = k8v4_sinks_cfg() if self.use_k8v4 else 0
+        self._k8v4_recent = k8v4_recent_cfg() if self.use_k8v4 else 0
+        self._k8v4_pools: dict[int, tuple] = {}
+        self._gla_lat_dim = gla_lat_dim() if self.use_gla else 256
         self.kv_cache_num_heads = 1 if self.use_gla else self.num_kv_heads
+        self.kv_cache_head_dim = (
+            K8V4_HALF_B if self.use_k8v4 else (self._gla_lat_dim // 2 if self.use_gla else self.head_dim)
+        )
         self._gla_projs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
         global _GLOBAL_OPT_LOGGED
-        if (self.elr_global_kv or self.use_gla) and not _GLOBAL_OPT_LOGGED:
+        if (self.elr_global_kv or self.use_gla or self.use_k8v4) and not _GLOBAL_OPT_LOGGED:
             _GLOBAL_OPT_LOGGED = True
             log.info(
-                "Inkling2 global KV lossy opts active: ELR_GLOBAL_KV=%s | GLA_G4_R256=%s (path=%s)",
+                "Inkling2 global KV opts: ELR=%s | GLA=%s (path=%s) | K8V4=%s (h32=%s, S=%d, W=%d)",
                 self.elr_global_kv,
                 self.use_gla,
                 gla_global_path() if self.use_gla else None,
+                self.use_k8v4,
+                self._k8v4_h32,
+                self._k8v4_sinks,
+                self._k8v4_recent,
             )
 
         self.conv_state = conv_state
@@ -415,11 +473,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 f"{prefix}.pass{p}",
                 self.num_heads,
                 self.kv_cache_num_heads,
-                self.head_dim,
+                self.kv_cache_head_dim,
                 self.sliding_window if is_local else None,
             )
             for p in range(1, 1 if share_kv else len(self.conv_states))
         )
+        if self.use_k8v4:
+            register_k8v4_owner(self)
         self.k_sconv, self.v_sconv = (
             Inkling2ShortConv(
                 kv_size,
@@ -438,6 +498,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         self._use_cuda_attn_dec2 = (
             self._use_cuda_attn
             and not self.use_gla
+            and not self.use_k8v4
             and supports_dec2(
                 self.num_heads, self.num_kv_heads, self.head_dim, self.d_rel, torch.float16
             )
@@ -457,6 +518,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         self._use_cuda_attn_pf_wmma = (
             self._use_cuda_attn_pf
             and not self.use_gla
+            and not self.use_k8v4
             and os.environ.get("INKLING_USE_CUDA_ATTN_PF_WMMA", "1") != "0"
             and supports_prefill_wmma(
                 self.num_heads, self.num_kv_heads, self.head_dim, self.d_rel, torch.float16
@@ -489,10 +551,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             self._load_offline_fp8_weights(dev)
         if self.use_gla and not self._gla_projs:
             self._load_gla_projectors(dev)
+        if self.use_k8v4:
+            load_attn_rel_k8v4_ext()
+            get_k8v4_linear_slots(8192, dev)
 
     def _load_gla_projectors(self, dev: torch.device) -> None:
         load_attn_rel_gla_ext()
-        preallocate_gla_workspace(slots=32768, max_tokens=8192, device=dev)
+        preallocate_gla_workspace(slots=32768, max_tokens=8192, device=dev, lat_dim=self._gla_lat_dim)
         sf = get_gla_safetensors()
         assert sf is not None
         m = re.search(r"layers\.(\d+)\.", self.prefix)
@@ -606,7 +671,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         return _make_kv_cache_spec(
             vllm_config,
             self.kv_cache_num_heads,
-            self.head_dim,
+            self.kv_cache_head_dim,
             self.sliding_window if self.is_local else None,
         )
 
@@ -757,7 +822,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             md = cast(Inkling2AttentionMetadata | None, attn_metadata.get(layer_name))
         if md is None:
             # Profile run before KV allocation: reserve transient attention workspace peak.
-            if self._use_cuda_attn_pf_wmma:
+            if self._use_cuda_attn_pf_wmma or self.use_k8v4:
                 _q_tmp = torch.empty(q.shape, dtype=q.dtype, device=q.device)
                 _r_tmp = torch.empty(r.shape, dtype=r.dtype, device=r.device)
                 del _q_tmp, _r_tmp
@@ -849,6 +914,120 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 return
 
         num_decodes, num_decode_tokens, decode_splits = self._plan_decode(md, num_tokens)
+
+        # Global K8V4 path (400 B/tok, 1.28x over FP8; composable with ELR, RingAPC, H32 & ExactVPool).
+        if self.use_k8v4:
+            kv_post = q.new_empty((2, 1, num_tokens, 2, 128))
+            k_scratch = kv_post[0]
+            v_scratch = kv_post[1]
+            lin_slots = get_k8v4_linear_slots(num_tokens, q.device)
+            pool = ensure_k8v4_exact_pool(self, pass_idx, key_cache)
+            pos64 = positions if positions.dtype == torch.int64 else positions.to(torch.int64)
+
+            if decode_splits and num_decode_tokens == num_tokens:
+                # Pure decode / verify path (100% CUDA-graph safe, zero CPU syncs).
+                clipped_q = q.new_empty(q.shape)
+                rel_logits = q.new_empty((num_tokens + 128, self.num_heads, self.rel_extent + 256))
+                attention_prologue(
+                    q, r, k, v,
+                    self.q_scale, self.r_scale, tau, self.rel_proj_shifted,
+                    self.k_sconv.conv_weight, self.v_sconv.conv_weight,
+                    k_dynamic, v_dynamic, conv_state.kv_cache,
+                    positions, conv_md.block_table, conv_md.seq_idx,
+                    conv_md.slot_mapping, conv_md.query_start,
+                    k_scratch, v_scratch, lin_slots,
+                    clipped_q, rel_logits, md.query_start_loc, md.seq_lens,
+                    clip_threshold=self.qk_clip, rel_threshold=self.rel_clip, norm_eps=self.eps,
+                    tail_src_toks=conv_md.tail_src_toks, tail_req_slots=conv_md.tail_req_slots,
+                    num_tail_writes=conv_md.num_tail_writes,
+                    ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
+                    ckpt_b_pos=conv_md.ckpt_b_pos, ckpt_qstart=conv_md.ckpt_qstart,
+                    ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
+                    num_ckpt_writes=conv_md.num_ckpt_writes,
+                )
+                k8v4_scatter_write_cuda(
+                    k_scratch[0], v_scratch[0], key_cache, value_cache, md.slot_mapping,
+                    positions=pos64, token_seq_lens=None, pool=pool,
+                    sinks=self._k8v4_sinks, recent=self._k8v4_recent, use_h32=self._k8v4_h32,
+                )
+                rel_k8v4_decode_attention_cuda(
+                    clipped_q, key_cache, value_cache, rel_logits, gate, sinks, output,
+                    block_table=md.block_table, cache_seqlens=md.seq_lens,
+                    cu_seqlens_q=md.query_start_loc, max_query_len=md.max_query_len,
+                    num_actual_tokens=md.num_actual_tokens, softmax_scale=self.scaling,
+                    num_splits=decode_splits, use_h32=self._k8v4_h32, pool=pool,
+                )
+                return
+
+            # Prefill or mixed batch: run kv_conv_prologue + K8V4 scatter + WMMA on-the-fly prefill!
+            kv_conv_prologue(
+                k, v, self.k_sconv.conv_weight, self.v_sconv.conv_weight,
+                k_dynamic, v_dynamic, conv_state.kv_cache,
+                positions, conv_md.block_table, conv_md.seq_idx,
+                conv_md.slot_mapping, conv_md.query_start,
+                k_scratch, v_scratch, lin_slots,
+                clip_threshold=self.qk_clip, norm_eps=self.eps,
+                tail_src_toks=conv_md.tail_src_toks, tail_req_slots=conv_md.tail_req_slots,
+                num_tail_writes=conv_md.num_tail_writes,
+                ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
+                ckpt_b_pos=conv_md.ckpt_b_pos, ckpt_qstart=conv_md.ckpt_qstart,
+                ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
+                num_ckpt_writes=conv_md.num_ckpt_writes,
+            )
+            tok_seq_lens = None
+            if self._k8v4_recent > 0 and pool is not None:
+                q_lens = md.query_start_loc[1:] - md.query_start_loc[:-1]
+                tsl = torch.repeat_interleave(md.seq_lens.to(torch.int32), q_lens.to(torch.int64))
+                if tsl.numel() < num_tokens:
+                    tsl = torch.cat([tsl, torch.zeros(num_tokens - tsl.numel(), dtype=torch.int32, device=q.device)])
+                tok_seq_lens = tsl[:num_tokens].contiguous()
+            k8v4_scatter_write_cuda(
+                k_scratch[0], v_scratch[0], key_cache, value_cache, md.slot_mapping,
+                positions=pos64, token_seq_lens=tok_seq_lens, pool=pool,
+                sinks=self._k8v4_sinks, recent=self._k8v4_recent, use_h32=self._k8v4_h32,
+            )
+            if decode_splits:
+                dec_q = torch.empty((num_decode_tokens, self.num_heads, self.head_dim), dtype=q.dtype, device=q.device)
+                dec_rel = q.new_empty((num_decode_tokens + 128, self.num_heads, self.rel_extent + 256))
+                qr_clip_rel_only(
+                    q[:num_decode_tokens], r[:num_decode_tokens],
+                    self.q_scale, self.r_scale,
+                    None if tau is None else tau[:num_decode_tokens],
+                    self.rel_proj_shifted, dec_q, dec_rel,
+                    conv_md.seq_idx[:num_decode_tokens],
+                    md.query_start_loc[: num_decodes + 1], md.seq_lens[:num_decodes],
+                    clip_threshold=self.qk_clip, rel_threshold=self.rel_clip,
+                )
+                dec_actual = md.num_decode_tokens
+                max_q = min(self.max_decode_query_len, dec_actual - num_decodes + 1)
+                rel_k8v4_decode_attention_cuda(
+                    dec_q, key_cache, value_cache, dec_rel,
+                    gate[:num_decode_tokens], sinks[:num_decode_tokens], output[:num_decode_tokens],
+                    block_table=md.block_table[:num_decodes], cache_seqlens=md.seq_lens[:num_decodes],
+                    cu_seqlens_q=md.query_start_loc[: num_decodes + 1],
+                    max_query_len=max_q, num_actual_tokens=dec_actual,
+                    softmax_scale=self.scaling, num_splits=decode_splits,
+                    use_h32=self._k8v4_h32, pool=pool,
+                )
+            pf_q, pf_r = clip_qr(
+                q[num_decode_tokens:], r[num_decode_tokens:],
+                self.q_scale, self.r_scale,
+                None if tau is None else tau[num_decode_tokens:],
+                clip_threshold=self.qk_clip, rel_threshold=self.rel_clip,
+            )
+            nt = md.num_actual_tokens - (md.num_decode_tokens if num_decodes else 0)
+            cu_q = md.query_start_loc[num_decodes:]
+            if num_decodes:
+                cu_q = cu_q - md.num_decode_tokens
+            rel_k8v4_prefill_wmma_cuda(
+                pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
+                gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
+                block_table=md.block_table[num_decodes:], cache_seqlens=md.seq_lens[num_decodes:],
+                cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
+                num_actual_tokens=max(nt, 0), softmax_scale=self.scaling,
+                use_h32=self._k8v4_h32, pool=pool,
+            )
+            return
 
         # Fast path 2: On-the-fly Tensor-Core R @ rel_proj WMMA prefill (eliminates global rel_logits!).
         if (
@@ -1013,12 +1192,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             c_raw = torch.mm(kv_post, w_down)
             gla_scatter_fp8_cuda(c_raw, key_cache, value_cache, md.slot_mapping)
 
+            ld = self._gla_lat_dim
             q_pack = q.new_empty((2, num_tokens, 3, 128))
             gla_pack_q_cuda(clipped_q, q_pack)
             q_lat = torch.bmm(q_pack.view(2, 3 * num_tokens, 128), u_k_t).view(
-                2, num_tokens, 3, 256
+                2, num_tokens, 3, ld
             )
-            o_lat = q.new_empty((2, num_tokens, 3, 256))
+            o_lat = q.new_empty((2, num_tokens, 3, ld))
             is_mixed = decode_splits > 0 and num_decode_tokens < num_tokens
             if decode_splits:
                 dec_actual = md.num_decode_tokens if is_mixed else md.num_actual_tokens
@@ -1069,7 +1249,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 )
                 if num_decode_tokens:
                     o_lat[:, num_decode_tokens:].copy_(o_pf)
-            v_out = torch.bmm(o_lat.view(2, 3 * num_tokens, 256), u_v).view(
+            v_out = torch.bmm(o_lat.view(2, 3 * num_tokens, ld), u_v).view(
                 2, num_tokens, 3, 128
             )
             gla_gate_epilogue_cuda(v_out, gate, output)

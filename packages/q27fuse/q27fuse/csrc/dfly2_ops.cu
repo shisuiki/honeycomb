@@ -999,7 +999,7 @@ void dfly2_gla_q_absorb(torch::Tensor q_in, torch::Tensor anchor_pos, int64_t st
   const int N = (int)q_in.size(0);
   if (N <= 0) return;
   const int r_lat = (int)w_k_up_sc.size(1);
-  TORCH_CHECK(r_lat == 192 || r_lat == 256, "dfly2_gla_q_absorb: r_lat must be 192 or 256");
+  TORCH_CHECK(r_lat == 192 || r_lat == 256 || r_lat == 320, "dfly2_gla_q_absorb: r_lat must be 192, 256, or 320");
   const at::cuda::CUDAGuard guard(q_in.device());
   dim3 grid((unsigned)N, (unsigned)(r_lat / 64));
   auto st = at::cuda::getCurrentCUDAStream();
@@ -1008,8 +1008,13 @@ void dfly2_gla_q_absorb(torch::Tensor q_in, torch::Tensor anchor_pos, int64_t st
         reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()), anchor_pos.data_ptr<int>(),
         (int)stride_blk, (int)slot_fixed, reinterpret_cast<const __half*>(w_k_up_sc.data_ptr<at::Half>()),
         reinterpret_cast<__half*>(q_cat.data_ptr<at::Half>()));
-  } else {
+  } else if (r_lat == 256) {
     k_gla_q_absorb<256><<<grid, 192, 0, st>>>(
+        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()), anchor_pos.data_ptr<int>(),
+        (int)stride_blk, (int)slot_fixed, reinterpret_cast<const __half*>(w_k_up_sc.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(q_cat.data_ptr<at::Half>()));
+  } else {
+    k_gla_q_absorb<320><<<grid, 192, 0, st>>>(
         reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()), anchor_pos.data_ptr<int>(),
         (int)stride_blk, (int)slot_fixed, reinterpret_cast<const __half*>(w_k_up_sc.data_ptr<at::Half>()),
         reinterpret_cast<__half*>(q_cat.data_ptr<at::Half>()));
@@ -1044,9 +1049,17 @@ void dfly2_stage_b_merge(torch::Tensor o_in, torch::Tensor lse_ctx, torch::Tenso
         reinterpret_cast<const __half*>(v_blk.data_ptr<at::Half>()),
         reinterpret_cast<const __half*>(qkv.data_ptr<at::Half>()), wv,
         reinterpret_cast<__half*>(out.data_ptr<at::Half>()), (float)scale);
-  } else {
-    TORCH_CHECK(r_lat == 256, "dfly2_stage_b_merge: r_lat must be 0, 192, or 256");
+  } else if (r_lat == 256) {
     k_stage_b_merge<256><<<grid, 192, 0, st>>>(
+        reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()), lse_ctx.data_ptr<float>(),
+        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(k_blk.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(v_blk.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(qkv.data_ptr<at::Half>()), wv,
+        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), (float)scale);
+  } else {
+    TORCH_CHECK(r_lat == 320, "dfly2_stage_b_merge: r_lat must be 0, 192, 256, or 320");
+    k_stage_b_merge<320><<<grid, 192, 0, st>>>(
         reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()), lse_ctx.data_ptr<float>(),
         reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
         reinterpret_cast<const __half*>(k_blk.data_ptr<at::Half>()),
@@ -1141,9 +1154,21 @@ void dfly2_stage_c_combine(torch::Tensor o_in, torch::Tensor q_in, torch::Tensor
         reinterpret_cast<const __half*>(block_sink.data_ptr<at::Half>()), wv,
         reinterpret_cast<__half*>(out_in.data_ptr<at::Half>()),
         gate_stride, out_stride, (int)slot, bias_stride, (float)scale);
-  } else {
-    TORCH_CHECK(r_lat == 256, "dfly2_stage_c_combine: r_lat must be 0, 192, or 256");
+  } else if (r_lat == 256) {
     k_stage_c_combine<256><<<(unsigned)B, 192, 0, st>>>(
+        reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(blk_k.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(blk_v.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(gate_raw.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(block_gate_bias.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(block_rel_bias.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(block_sink.data_ptr<at::Half>()), wv,
+        reinterpret_cast<__half*>(out_in.data_ptr<at::Half>()),
+        gate_stride, out_stride, (int)slot, bias_stride, (float)scale);
+  } else {
+    TORCH_CHECK(r_lat == 320, "dfly2_stage_c_combine: r_lat must be 0, 192, 256, or 320");
+    k_stage_c_combine<320><<<(unsigned)B, 192, 0, st>>>(
         reinterpret_cast<const __half*>(o_in.data_ptr<at::Half>()),
         reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
         reinterpret_cast<const __half*>(blk_k.data_ptr<at::Half>()),

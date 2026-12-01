@@ -18,8 +18,11 @@
   - Replaces the single-layer MTP drafter with a 3-layer block-parallel (`γ = 5`, `block_size = 6`) + sequential `AttentiveCorrection` drafter (`dfly2.py`, `dfly2_ops.cu`) reading target post-RoPE KV directly from Q27 layers `[47, 55, 63]` (**`0 B` draft KV**, zero draft prefill pass!).
   - Quantized offline via `packages/q27fuse/tools/quantize_dfly2.py` to `NVFP4-FP8` (`272.9 MB/GPU` TP4, NVFP4 MLPs on `mlp_fp4.cu`/`mlp_short.cu` + FP8 QPN8 projections on `fp8_lin.cu`/`fp8_short.cu`, `cos = 0.9990` / `logits cos = 0.99965` live vs BF16 reference across multi-page KV).
   - Incorporates merged Stage C `block_gate` (`hc_mega_proj`, `4736` cols) + merged `hc_out_proj` (`-15` kernels/step), **fused single-AR Stage C `(val, tok, hc_embed_norm(E(tok)))`** (`Q27_DFLY2_FUSE_EMB_AR=1`, `-4` TP4 AllReduces & `-12` kernels/step for `B≤8`), graph-pool AllReduce buffers (`0` non-IPC copies), FULL CUDA-graph capture per `(B_pad, K)` bucket (`Q27_SPEC_K="5@1,3@4,2@17"`), `draftscreen` top-1 screening, native `K = 5` (`tm = 6`) GDN verify (`gdn_verify.cu`), and **zero-retrain `GLA-g4` compatibility** (`gla_q_absorb` + `attn_gla_mq` LSE + fused `v_up` block merge).
+- **Opt-In `K8V4` Paged KV Cache + Exact-FP8 Sinks/Recent (`Q27_K8V4=1`)**:
+  - Zero-calibration `400 B/tok` paged KV (`1.28×` denser layout + `0.87 GiB` lower prefill profile peak → **`+36.1%–36.4%` live GPU KV capacity**, e.g. `642K → 876K` MTP4 / `667K → 907K` DFly2-KV) storing exact FP8 E4M3FN `K8` (`256 B`) + symmetric group-32 `INT4` `V4` (`128 B` + `16 B` FP16 scales) in a 16B-aligned per-block slab (`attn_k8v4_mq.cu`, **0 bytes register spill**, FULL CUDA-graph safe, works on both `MTP4` and `DFly2-KV` and across any fine-tune).
+  - Opt-in **Exact-FP8 V Side-Pool** (`Q27_K8V4_SINKS=64 Q27_K8V4_RECENT=256`): keeps attention sink and recent-window 16-token tiles in exact FP8 E4M3FN with per-tile 64-bit K8 content signatures for safe eviction/prefix-reuse fallback, cutting live paged-KV `ΔNLL` **`4.2×`** (`+0.00117 → +0.00025..+0.00028`, `|Δlogp| = 0.0035`, `36/36` RULER up to `80.6K` tokens) while delivering **`+12%–44%` higher 8K decode throughput** at `C=8..32` (`2,367 tok/s` `MTP4 C=32`, `1,945 tok/s` `DFly2 C=16`).
 - **Opt-In TP4-Native `GLA-g4` KV Compression (`Q27_GLA_CKPT=<path>`)**:
-  - Compresses all 16 target full-attention layers and `mtp.layers.0` into 1 shared FP8 latent head per GPU (`320 B/tok` for `u256`, `256 B/tok` for `u192`, zero cross-GPU replication), spliced directly into QPN8 `qkv_proj` with compressed hybrid Mamba/Attention page alignment (`Platform.update_block_size_for_backend`) and served by single-read shared-latent `HMMA.884` attention (`attn_gla_mq.cu`).
+  - Compresses all 16 target full-attention layers and `mtp.layers.0` into 1 shared FP8 latent head per GPU (`384 B/tok` for `u320` [`1.33×`], `320 B/tok` for `u256` [`1.60×`], `256 B/tok` for `u192` [`2.00×`], zero cross-GPU replication), spliced directly into QPN8 `qkv_proj` with compressed hybrid Mamba/Attention page alignment (`Platform.update_block_size_for_backend`) and served by single-read shared-latent `HMMA.884` attention (`attn_gla_mq.cu`, 0 spills). Includes `packages/q27fuse/tools/distill_gla_g4.py` for 4-GPU sequential KL distillation.
 
 ## Cross-Framework Benchmarks (`4× V100-SXM2-16GB`, `8K–32K` Mixed KV, `1Cat-vLLM v1.5.4`)
 
@@ -39,6 +42,19 @@
 
 ![Volta sm_70 aggregate rooflines for Qwen3.8-27B](assets/qwen3_27b_rooflines.png)
 
+## Live KV Compression Sweep (`4× V100-SXM2-16GB`, `util=0.85`, `max_len=131K`, `8K` Decode)
+
+| Config (`Qwen3.8-27B-NVFP4`) | GPU KV Pool | 8K Decode `C=1 / 8 / 16 / 32` | Cold TTFT `4K / 16K` | Paged-KV `ΔNLL` / `\|Δlogp\|` / Non-Argmax | RULER `20K / 40K / 80K` |
+|---|---:|---:|---:|---:|---:|
+| `MTP4` FP8 Baseline (`1.00×`) | `642.3K` | `292 / 1,173 / 1,902 / 2,117 tok/s` | `865 / 3,479 ms` | `+0.00000 / 0.0000 / 0.16%` | `12 / 12 / 12` (`100%`) |
+| **`MTP4` `K8V4` + Sinks(64)/Recent(256)** | **`876.1K` (`+36.4%`)** | **`281 / 1,550 / 2,353 / 2,367 tok/s`** | **`844`** `/ 4,194 ms` | **`+0.00025 / 0.0036 / 0.46%`** | **`12 / 12 / 12` (`100%`)** |
+| `MTP4` Distilled `GLA-g4 u320` (`1.33×`) | `910.6K` (`+41.8%`) | `259 / 1,393 / 2,155 / 2,231 tok/s` | `850 / 4,226 ms` | `+0.01872 / 0.0409 / 2.83%` | `12 / 12 / 12` (`100%`) |
+| `DFly2-KV` FP8 Baseline (`1.00×`) | `666.6K` | `208 / 1,101 / 1,349 / 1,321 tok/s` | `856 / 3,411 ms` | `+0.00000 / 0.0000 / 0.16%` | `12 / 12 / 12` (`100%`) |
+| `DFly2-KV` `K8V4` plain (`H32=0`) | `907.2K` (`+36.1%`) | `187 / 1,570 / 1,969 / 1,714 tok/s` | `846 / 4,105 ms` | `+0.00117 / 0.0137 / 1.11%` | `12 / 12 / 12` (`100%`) |
+| **`DFly2-KV` `K8V4` + Sinks(64)/Recent(256)** | **`907.2K` (`+36.1%`)** | **`191 / 1,521 / 1,945 / 1,736 tok/s`** | **`845`** `/ 4,114 ms` | **`+0.00028 / 0.0035 / 0.42%`** | **`12 / 12 / 12` (`100%`)** |
+| `DFly2-KV` Fixed Zero-Retrain `GLA u320` | `945.1K` (`+41.8%`) | `199 / 1,070 / 1,619 / 1,623 tok/s` | `854 / 4,152 ms` | `+0.01697 / 0.0401 / 2.73%` | `12 / 12 / 12` (`100%`) |
+| `DFly2-KV` Old `GLA-g4 u256` (`1.60×`) | `1,134.8K` (`+70.2%`) | `181 / 1,323 / 1,777 / 1,691 tok/s` | `852 / 4,147 ms` | `+0.04082 / 0.0732 / 3.87%` | `12 / 12 / 12` (`100%`) |
+
 ## Configuration Reference
 
 | Env Var | Default | Description |
@@ -55,7 +71,12 @@
 | `Q27_SPF` | `1` | Exact short/agentic W4/W8 GEMMs (`mlp_short.cu`, `fp8_short.cu`); `0` disables. |
 | `Q27_DS` | `1` | Rotated 1-bit draft screen (`draft_screen.cu`); `0` falls back to stock/exact draft head. |
 | `Q27_PF_PK` | `0` | Opt-in packed `H_32` long-prefill MLP (`1`, plus optional `Q27_PF_H32_PLANE=weights/qwen3-27b/h32_planes` for 1-bit BF16 plane; unset uses zero-plane). |
-| `Q27_GLA_CKPT` | `""` | Opt-in TP4-native `GLA-g4` projectors (`weights/qwen3-27b/gla_g4_u256_qo_mtp.safetensors` or `gla_g4_u192_qo_mtp.safetensors`; zero-retrain compatible with `Q27_DFLY2_CKPT`). |
+| `Q27_K8V4` | `0` | Opt-in zero-calibration `K8V4` paged KV cache (`400 B/tok`, `+36%` live GPU KV, mutually exclusive with `Q27_GLA_CKPT`; works with `MTP4` and `DFly2-KV`). |
+| `Q27_K8V4_H32` | `0` | Opt-in `H_32` Walsh–Hadamard V rotation for `K8V4` (`0` recommended on Q27 since V has low channel kurtosis). |
+| `Q27_K8V4_SINKS` | `0` | Opt-in Exact-FP8 V side-pool sink token budget (`64` recommended; `0` disables). |
+| `Q27_K8V4_RECENT` | `0` | Opt-in Exact-FP8 V side-pool recent window budget (`256` recommended; `0` disables). |
+| `Q27_K8V4_MTP` | `1` | Also apply `K8V4` to `mtp.layers.0` for zero-padding `MTP4` hybrid alignment (`0` keeps `mtp0` FP8). |
+| `Q27_GLA_CKPT` | `""` | Opt-in TP4-native `GLA-g4` projectors (`r=192 / 256 / 320`, `.safetensors` or `.pt`; zero-retrain compatible with `Q27_DFLY2_CKPT`). |
 | `Q27_FUSE_BUILD` | `~/.cache/q27fuse/build` | Directory prefix for compiled CUDA extensions. |
 
 Prebuilt LFS artifacts live under [`weights/qwen3-27b/`](../weights/qwen3-27b/) (`gla_g4_u256_qo_mtp.safetensors`, `gla_g4_u192_qo_mtp.safetensors`, `h32_planes/h32_planes_r{0..3}.safetensors`), and the trained `DFly2-KV` drafter (root BF16 `model.safetensors`, quantized `nvfp4_fp8/model.safetensors`) + `gla_g4/` projectors are hosted at [`hedgedhog/Qwen3.8-27B-GLA-g4-DFly2`](https://huggingface.co/hedgedhog/Qwen3.8-27B-GLA-g4-DFly2) (on-policy rollout corpus: [`hedgedhog/Qwen3.8-27B-OnPolicy-Targeted-250M`](https://huggingface.co/datasets/hedgedhog/Qwen3.8-27B-OnPolicy-Targeted-250M)). Launch helper: [`packages/q27fuse/tools/serve_q27.sh`](../packages/q27fuse/tools/serve_q27.sh).

@@ -192,7 +192,7 @@ def _ensure_workspace(dev: torch.device, hkv: int = 1):
     n_po = 16
     n_pml = 16
     with torch.cuda.device(dev):
-        for r_lat in (192, 256):
+        for r_lat in (192, 256, 320):
             for Q in range(1, 9):
                 for b in range(1, MAX_B + 1):
                     s_req = _pick_splits(b, Q, r_lat)
@@ -202,8 +202,8 @@ def _ensure_workspace(dev: torch.device, hkv: int = 1):
         po = torch.empty((n_po,), dtype=torch.float32, device=dev)
         pml = torch.empty((n_pml,), dtype=torch.float32, device=dev)
         cnt = torch.zeros((MAX_B * hkv,), dtype=torch.int32, device=dev)
-        q_cat_buf = torch.empty((MAX_ROUTE_A_TOK * 6 * 320,), dtype=torch.float16, device=dev)
-        o_lat_buf = torch.empty((MAX_ROUTE_A_TOK * 6 * 256,), dtype=torch.float16, device=dev)
+        q_cat_buf = torch.empty((MAX_ROUTE_A_TOK * 6 * 384,), dtype=torch.float16, device=dev)
+        o_lat_buf = torch.empty((MAX_ROUTE_A_TOK * 6 * 320,), dtype=torch.float16, device=dev)
         for Q in range(1, 9):
             _get_offsets(dev, Q)
     _WS[key] = (po, pml, cnt, q_cat_buf, o_lat_buf)
@@ -237,22 +237,35 @@ def _install_prealloc():
 
 
 def _tag_aot_cache(tag: str) -> None:
-    """Mix GLA tag into vLLM's AOT compile-cache key for both target and drafter so caches never collide."""
+    """Mix GLA tag into both vLLM's AOT and torch_compile_cache keys so distinct ranks/modes never collide."""
     from vllm.compilation import decorators as D
     if tag not in _AOT_TAGS:
         _AOT_TAGS.append(tag)
     orig = D._model_hash_key
-    if getattr(orig, "_q27_gla_tagged", False):
-        return
+    if not getattr(orig, "_q27_gla_tagged", False):
+        def _model_hash_key(fn):
+            h = orig(fn)
+            if _AOT_TAGS:
+                h = hashlib.sha256((h + "|" + "|".join(_AOT_TAGS)).encode()).hexdigest()
+            return h
 
-    def _model_hash_key(fn):
-        h = orig(fn)
-        if _AOT_TAGS:
-            h = hashlib.sha256((h + "|" + "|".join(_AOT_TAGS)).encode()).hexdigest()
-        return h
+        _model_hash_key._q27_gla_tagged = True
+        D._model_hash_key = _model_hash_key
 
-    _model_hash_key._q27_gla_tagged = True
-    D._model_hash_key = _model_hash_key
+    try:
+        from vllm.config.vllm import VllmConfig
+        orig_ch = VllmConfig.compute_hash
+        if not getattr(orig_ch, "_q27_gla_tagged", False):
+            def _compute_hash(self):
+                h = orig_ch(self)
+                if _AOT_TAGS:
+                    h = hashlib.sha256((h + "|" + "|".join(_AOT_TAGS)).encode()).hexdigest()
+                return h
+
+            _compute_hash._q27_gla_tagged = True
+            VllmConfig.compute_hash = _compute_hash
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _install_qkv_splicing():
@@ -630,14 +643,14 @@ def apply() -> None:
     _tag_aot_cache(f"q27fuse.gla/r{r_tgt}/mtp{r_mtp}/fq{int(_gla_fuse_qkv())}/v2")
 
     all_ranks = {int(ckpt_cpu["layers"][li]["kv_a"][0].shape[0]) for li in FULL_LAYERS if li in ckpt_cpu["layers"]}
-    if len(ckpt_cpu["layers"]) == len(FULL_LAYERS) and all_ranks == {r_tgt} and r_tgt in (192, 256):
+    if len(ckpt_cpu["layers"]) == len(FULL_LAYERS) and all_ranks == {r_tgt} and r_tgt in (192, 256, 320):
         if (not mtp_on) or (r_mtp == r_tgt):
             _install_hybrid_block_sizing(r_tgt, mtp_on)
 
-    # Add fused qkv_proj shapes (3328 / 3392) to pf2.FP8_ALGO so long prefill also gets cuBLAS algo 6
+    # Add fused qkv_proj shapes (3328 / 3392 / 3456) to pf2.FP8_ALGO so long prefill also gets cuBLAS algo 6
     try:
         from . import pf2
-        for n_col in (3072, 3328, 3392):
+        for n_col in (3072, 3328, 3392, 3456):
             pf2.FP8_ALGO.setdefault((5120, n_col), [(1536, 1 << 30, 0, 6)])
     except Exception:  # noqa: BLE001
         pass
@@ -667,7 +680,7 @@ def apply() -> None:
         tp_rank = get_tensor_model_parallel_rank()
         kv_a_cpu = ld["kv_a"][tp_rank]
         r_g = int(kv_a_cpu.shape[0])
-        if r_g not in (192, 256):
+        if r_g not in (192, 256, 320):
             # Lossless r_g == 448 layers stay untouched on native attn_mq.cu!
             return
         rk = [int(x) for x in ld["rope_keep"]]
@@ -718,7 +731,7 @@ def apply() -> None:
         attn_mod.impl.forward = _make_gla_impl_forward(self, attn_mod.impl.forward)
 
         if tp_rank == 0 and (tag == "L3" or tag == "mtp0"):
-            comp_layers = [li for li in FULL_LAYERS if int(ckpt_cpu["layers"][li]["kv_a"][0].shape[0]) in (192, 256)]
+            comp_layers = [li for li in FULL_LAYERS if int(ckpt_cpu["layers"][li]["kv_a"][0].shape[0]) in (192, 256, 320)]
             log.warning("q27fuse.gla: active on %s (r=%d, kv_scale=%.5f, target=%d/16, mtp0=%s, fuse_qkv=%s)",
                         tag, r_g, self._gla_kv_scale, len(comp_layers), mtp_on, _gla_fuse_qkv())
 

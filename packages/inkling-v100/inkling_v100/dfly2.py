@@ -40,7 +40,12 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
-from .ops.attn_rel_gla_cuda import gla_pack_q_cuda
+from .ops.attn_rel_gla_cuda import dfly2_gla_ctx_attn_cuda, gla_lat_dim, gla_pack_q_cuda
+from .ops.attn_rel_k8v4_cuda import (
+    dfly2_k8v4_ctx_attn_cuda,
+    ensure_exact_pool as ensure_k8v4_exact_pool,
+    load_attn_rel_k8v4_ext,
+)
 from .ops.dfly2_ops_cuda import (
     empty_f32,
     load_dfly2_ops_ext,
@@ -702,14 +707,15 @@ class Inkling2DFly2Speculator(BaseSpeculator):
             "h_corr_c": torch.empty(B, H_DIM, dtype=torch.float16, device=dev),
             "logits_c": torch.empty(B, lm_shard, dtype=torch.float32, device=dev),
         }
+        gla_ld = gla_lat_dim() if has_gla else 256
         if has_gla:
             bufs["q_pack_b"] = torch.empty(2 * N8 * 3 * HD, dtype=torch.float16, device=dev)
-            bufs["q_lat_b"] = torch.empty(2 * N8 * 3 * 256, dtype=torch.float16, device=dev)
-            bufs["o_lat_b"] = torch.empty(2 * N8 * 3 * 256, dtype=torch.float16, device=dev)
+            bufs["q_lat_b"] = torch.empty(2 * N8 * 3 * gla_ld, dtype=torch.float16, device=dev)
+            bufs["o_lat_b"] = torch.empty(2 * N8 * 3 * gla_ld, dtype=torch.float16, device=dev)
             bufs["v_out_b"] = torch.empty(2 * N8 * 3 * HD, dtype=torch.float16, device=dev)
 
         self._bufs = bufs
-        preallocate_dfly2_workspace(slots=max(32768, N8 * HQ_L * 10), head_dim=256 if has_gla else HD, device=dev)
+        preallocate_dfly2_workspace(slots=max(32768, N8 * HQ_L * 10), head_dim=gla_ld if has_gla else HD, device=dev)
         if self.tp_rank == 0:
             mb = sum(t.numel() * t.element_size() for t in bufs.values()) / 1e6
             log.info(
@@ -750,13 +756,20 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         if self._kv_ready:
             return
         has_gla = any(bool(getattr(m, "use_gla", False)) for m in self.target_attn_mods)
+        gla_ld = gla_lat_dim() if has_gla else HD
         preallocate_dfly2_workspace(
             slots=max(32768, self.max_num_reqs * BLK * HQ_L * 10),
-            head_dim=256 if has_gla else HD,
+            head_dim=gla_ld if has_gla else HD,
             device=self.device,
         )
         if self._use_fp8 or self._stage_c_fp8:
             preallocate_fp8_dequant_ws(self.device, 4608 * 2560)
+        if any(bool(getattr(m, "use_k8v4", False)) for m in self.target_attn_mods):
+            load_attn_rel_k8v4_ext()
+            for m in self.target_attn_mods:
+                if getattr(m, "use_k8v4", False) and m.kv_cache.numel() > 0:
+                    kc, _ = m._split_kv_cache(m.kv_cache)
+                    ensure_k8v4_exact_pool(m, 0, kc, self.max_num_reqs)
         self._kv_ready = True
 
     def _run_target_kv_attn(
@@ -791,10 +804,11 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         ctx_len = self._bufs["ctx_len"][:B]
         anchor_pos = self._bufs["anchor_pos"][:B]
 
+        gla_ld = int(getattr(m, "_gla_lat_dim", 256)) if is_gla else HD
         splits = plan_dfly2_splits(is_local, B, Q, is_gla=is_gla)
         if splits > 1:
             o_part, ml_part = preallocate_dfly2_workspace(
-                slots=B * Q * HQ_L * splits, head_dim=256 if is_gla else HD, device=self.device
+                slots=B * Q * HQ_L * splits, head_dim=gla_ld if is_gla else HD, device=self.device
             )
         else:
             o_part = ml_part = empty_f32(self.device)
@@ -804,28 +818,46 @@ class Inkling2DFly2Speculator(BaseSpeculator):
             _, u_k_t, u_v = m._gla_projs[0]
             N8 = B * BLK
             q_pack = self._bufs["q_pack_b"][: 2 * N8 * 3 * HD].view(2, N8, 3, HD)
-            q_lat = self._bufs["q_lat_b"][: 2 * N8 * 3 * 256].view(2, N8, 3, 256)
-            o_lat = self._bufs["o_lat_b"][: 2 * N8 * 3 * 256].view(2, N8, 3, 256)
+            q_lat = self._bufs["q_lat_b"][: 2 * N8 * 3 * gla_ld].view(2, N8, 3, gla_ld)
+            o_lat = self._bufs["o_lat_b"][: 2 * N8 * 3 * gla_ld].view(2, N8, 3, gla_ld)
             v_out = self._bufs["v_out_b"][: 2 * N8 * 3 * HD].view(2, N8, 3, HD)
             gla_pack_q_cuda(q, q_pack)
-            torch.bmm(q_pack.view(2, 3 * N8, HD), u_k_t, out=q_lat.view(2, 3 * N8, 256))
-            ext.dfly2_gla_ctx_attn_forward(
-                q_lat,
+            torch.bmm(q_pack.view(2, 3 * N8, HD), u_k_t, out=q_lat.view(2, 3 * N8, gla_ld))
+            if gla_ld == 256:
+                ext.dfly2_gla_ctx_attn_forward(
+                    q_lat, key_cache, value_cache, rel_all, o_lat, lse_out,
+                    bt, ctx_len, anchor_pos, o_part, ml_part, SCALE, splits,
+                )
+            else:
+                dfly2_gla_ctx_attn_cuda(
+                    q_lat, key_cache, value_cache, rel_all, o_lat, lse_out,
+                    bt, ctx_len, anchor_pos, o_part, ml_part, SCALE, splits,
+                )
+            torch.bmm(o_lat.view(2, 3 * N8, gla_ld), u_v, out=v_out.view(2, 3 * N8, HD))
+            out.view(N8, 2, 3, HD).copy_(v_out.permute(1, 0, 2, 3))
+            return
+
+        if getattr(m, "use_k8v4", False):
+            pool = ensure_k8v4_exact_pool(m, 0, key_cache, self.max_num_reqs)
+            dfly2_k8v4_ctx_attn_cuda(
+                q,
                 key_cache,
                 value_cache,
                 rel_all,
-                o_lat,
+                out,
                 lse_out,
                 bt,
                 ctx_len,
                 anchor_pos,
                 o_part,
                 ml_part,
-                SCALE,
-                splits,
+                Q=Q,
+                slot_fixed=slot_fixed,
+                softmax_scale=SCALE,
+                num_splits=splits,
+                use_h32=bool(m._k8v4_h32),
+                pool=pool,
             )
-            torch.bmm(o_lat.view(2, 3 * N8, 256), u_v, out=v_out.view(2, 3 * N8, HD))
-            out.view(N8, 2, 3, HD).copy_(v_out.permute(1, 0, 2, 3))
             return
 
         ext.dfly2_ctx_attn_forward(

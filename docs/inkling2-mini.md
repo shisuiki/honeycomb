@@ -4,10 +4,10 @@
 
 ## Overview
 
-- **13 Zero-Spill `sm_70` CUDA Extensions**:
+- **14 Zero-Spill `sm_70` CUDA Extensions**:
   - `ep4_moe_fused.cu` (1-launch persistent 80-CTA × 1024-thread `M≤8` EP4 NVFP4 MoE, 64 regs / 0 spills / occupancy 1, `1.7×–5.6×` faster than 4-launch), `nvfp4_prefill_moe.cu` (`BM=8/16/32/64` for `M>8`, `chunk_cap=4096`, exact native NVFP4 with fused softcapped SiTU), `mlp_mxfp8_moe.cu` (exact in-place E8M0 MXFP8 MoE).
   - `fp8_dense.cu` (offline per-channel `absmax` E4M3FN QPN8 dense attention projections + FP32-output `lm_head`, zero-copy Pass-0/Pass-1–2 slices, `KLD=0.0038` vs 48-visit FP32 oracle).
-  - `attn_rel_pf_wmma.cu` (3-head-shared WMMA prefill with on-the-fly Tensor-Core `R @ rel_proj`, eliminating `rel_logits` VRAM and accelerating short/local prefill `1.34×–1.47×`), `attn_rel_pf.cu` (`2×8` `HMMA.884` sheared relative-bias prefill fallback), `attn_rel_dec2.cu` (short-SASS 1-launch fused `kv_conv_prologue + decode_attention`, `3.5×–5.7×` faster on local `C=1`, active `C≤8` local / `C≤1` global), `attn_rel_dec.cu` (high-`C` split-KV FP8/FP16 decode/verify, **94% HBM2 peak**), `attn_rel_gla.cu` (opt-in `GLA-g4 r=256` decode/verify/prefill).
+  - `attn_rel_pf_wmma.cu` (3-head-shared WMMA prefill with on-the-fly Tensor-Core `R @ rel_proj`, eliminating `rel_logits` VRAM and accelerating short/local prefill `1.34×–1.47×`), `attn_rel_pf.cu` (`2×8` `HMMA.884` sheared relative-bias prefill fallback), `attn_rel_dec2.cu` (short-SASS 1-launch fused `kv_conv_prologue + decode_attention`, `3.5×–5.7×` faster on local `C=1`, active `C≤8` local / `C≤1` global), `attn_rel_dec.cu` (high-`C` split-KV FP8/FP16 decode/verify, **94% HBM2 peak**), `attn_rel_k8v4.cu` (opt-in zero-calibration global `K8V4` + online `H_32` V rotation + Exact-FP8 Sinks/Recent side-pool + WMMA prefill + DFly2 ctx attn), `attn_rel_gla.cu` (opt-in `GLA-g4` `r=256/320/352/384` decode/verify/prefill/DFly2 ctx attn).
   - `ep4_route.cu` (fused top-8 gate + EP4 grouping for `M>8`), `loop_blend.cu` (1-launch cooperative blend for `S*T≤8` + zero-copy strided `chunk=2048` multi-token for `S*T>8`), `all_reduce_conv_mix.cu` (1-shot NVLink P2P AllReduce with L2 prefetch, conditional rehearsal, direct post-MoE `[M, H]` path + `W=4` conv + FP32 AttnRes + RMSNorm), and `dfly2_ops.cu` (all zero-spill Stage A/B/C + shared target FP16/FP8/GLA-g4 context-KV kernels for `DFly2-KV`).
   - **Long-Prefill Fast Path (`-70 ms` per 4K chunk, bit-identical)**: 2-pass FP32 `attn_res` (`-38.3 ms`), zero-copy strided `chunk=2048` `loop_blend` (`-15.8 ms`), and `chunk_cap=4096` MoE (`-15.9 ms`) push cold prefill to **`9,913 / 10,029 / 9,917 / 9,458 tok/s`** at `1×4K / 1×8K / 1×16K / 1×32K` — **faster than upstream `1Cat-vLLM` across all 8 regimes (`1×128 → 1×32K`)** while keeping full FP32 AttnRes precision.
 - **Lossless `6.6×–15.8×` KV Capacity + Prefix Caching (`RingConv` + `RingAPC`)**:
@@ -17,8 +17,9 @@
   - **Native `DSpark7`**: Mounts `mtp.safetensors` zero-copy with CUDA-graphed draft/context-KV metadata, shard-local recurrent Markov drafting and shard-local greedy/probabilistic target rejection sampling (zero 201K-vocab all-gather for both `T=0` and `T>0`), and `VLLM_USE_SPINLOOP_EXT=1`.
   - **Zero-KV `DFly2-KV` (`dfly2.py`, `dfly2_ops.cu`)**: Drop-in 3-layer block-parallel (`block_size=8`, `γ=7`) + sequential SWA-1024 `AttentiveCorrection` drafter sharing target epilogue KV directly from `L20 (SWA), L23 (Global), L22 (SWA)` (`0 B` draft KV, `0 B` draft conv state, zero draft prefill pass). Optimized for Volta `sm_70` with **zero register spills** and **`0` non-IPC CustomAllReduce copies**: **software-pipelined `W4` (`INT4-g32`) draft-only `lm_head`** (`82.5 µs` at `M=1` = `792 GB/s`, `4.9×` faster than FP16 and `1.64×` faster than FP8, `65 MB/GPU`, `top1=100%`, `T=0.6 accept_ovl=99.72%`, 100% mathematically lossless on target output distribution since target verify uses exact target `lm_head`), **FP8 Stage C** (`cos=0.999959`, `top1=100%`), **fused single-AR Stage C token + embedding exchange** for `B≤8` (eliminating `6` TP4 embedding AllReduces/step), and merged Stage B/C projections (`-24` kernels/step). Runs inside FULL CUDA graphs for both greedy (`T=0`) and shard-local probabilistic (`T>0`) drafting/verification, works seamlessly with **RingAPC**, beats `DSpark7` at `S=1` agentic (`123` vs `116 tok/s`, `156` vs `143 t/s/u`), and reclaims 100% of DSpark7's 3-layer KV cache (**`375.6K` Exact FP16 unlocking `S=16` & `C=16`, `+34%` FP8 → `779.0K` unlocking `C=32` at `1,943 tok/s` with zero lossy KV, `+43%` `GLA-g4 + ELR` → `1,125.6K` tokens zero-retrain!**).
 - **Opt-In Composable Global-KV Compression (default OFF)**:
-  - `INKLING_GLA_PATH=<safetensors>`: Training-free Post-Prologue TP4-native `GLA-g4 r=256` (`2×` global KV, `Top-1=98.28%`, `KLD=0.0083`, `ΔNLL=-0.0089` vs FP32); paired with `DFly2-KV` (without ELR), supports **`~128K` est. practical context/user at `S=16`** (`0%` prefix sharing, `15%` margin).
-  - `INKLING_ELR_GLOBAL_KV=1`: Optional ELR last-loop KV sharing on looped global layers `L11, L17`; combined `GLA-g4 + ELR` reaches **`784.5K` KV (`DSpark7`)** and **`1,125.6K` KV (`DFly2-KV`, `22.9×` upstream, `34.4× 32K`)** (`Top-1=96.56%`, `KLD=0.0241`, `ΔNLL=+0.0113`).
+  - **`INKLING_K8V4=1`** *(recommended zero-calibration global KV compression)*: stores exact FP8 `K8` + symmetric group-32 `INT4` `V4` (`400 B/tok`, `bs=64/80` SWA/Global hybrid alignment → **`1.552M` GPU KV**, `+17.1%` total / `+25%` global) with default online `H_32` Walsh–Hadamard V rotation (`INKLING_K8V4_H32=1`) and optional Exact-FP8 Sinks/Recent side-pool (`INKLING_K8V4_SINKS=64 INKLING_K8V4_RECENT=256`). Composes cleanly with `INKLING_ELR_GLOBAL_KV=1` to reach **`2.375M` GPU KV (`+79.3%` vs FP8, beating `GLA-g4 r=256`'s `2.090M` by `+285K` tokens)** with zero calibration, `36/36` RULER up to `80.3K` tokens, and `|Δlogp|` `1.4×–3.7×` cleaner than `GLA-g4`.
+  - **`INKLING_GLA_PATH=<safetensors>`**: Post-Prologue TP4-native `GLA-g4` projectors supporting `r=256` (`2.00×`), `r=320` (`1.60×`), `r=352` (`1.45×`), and `r=384` (`1.33×`) with damped Q/O ridge (`reg=1e-2`) + DCT-II variance equalization (`calibrate_gla_g4.py --rank 352`) and optional 4-GPU KL distillation (`distill_gla_g4.py`). Fixing conditioning + DCT-II eliminates Old `GLA r=256`'s 40K RULER drop (`32/36 → 36/36`).
+  - **`INKLING_ELR_GLOBAL_KV=1`**: Optional ELR last-loop KV sharing on looped global layers `L11, L17`; composable with `INKLING_K8V4=1` (`2.375M` KV) or `INKLING_GLA_PATH` (`1.13M–2.9M+` KV depending on `max_model_len`/`util`).
 
 ## Cross-Framework Benchmarks (`4× V100-SXM2-16GB`, `8K–32K` Mixed KV, `util=0.88`, `1Cat-vLLM v1.5.4`)
 
@@ -37,6 +38,20 @@
 
 ![Inkling-2-Mini Volta sm_70 empirical roofline and zero-spill register audit](assets/inkling2_mini_roofline.png)
 
+## Live KV Compression Sweep (`4× V100-SXM2-16GB`, `DFly2-KV + RingAPC`, `util=0.88`, `max_len=131K`)
+
+| Config (`Inkling-2-Mini`) | GPU KV Pool | 8K Decode `C=1 / 4 / 8 / 16 / 32` | Cold TTFT `4K / 16K` | Paged-KV `ΔNLL` / `\|Δlogp\|` / Non-Argmax | RULER `20K / 40K / 80K` |
+|---|---:|---:|---:|---:|---:|
+| `FP8 KV` Baseline (`1.00×`) | `1,324.6K` | `250 / 565 / 931 / 1,427 / 1,826 tok/s` | `405 / 1,828 ms` | `+0.0000 / 0.000 / 28.61%` | `12 / 12 / 12` (`100%`) |
+| **`K8V4 + H32`** (`bs=64/80`) | **`1,551.6K` (`+17.1%`)** | **`242 / 723 / 983 / 1,600 / 1,761 tok/s`** | `411 / 1,823 ms` | **`-0.0010 / 0.141 / 28.76%`** | **`12 / 12 / 12` (`100%`)** |
+| **`K8V4 + H32 + Sinks(64)/Recent(256)`** | **`1,551.6K` (`+17.1%`)** | **`245 / 758 / 962 / 1,538 / 1,660 tok/s`** | `414 / 1,844 ms` | **`+0.0015 / 0.132 / 28.37%`** | **`12 / 12 / 12` (`100%`)** |
+| **`K8V4 + H32 + S/R + ELR`** *(0-calib)* | **`2,374.9K` (`+79.3%`)** | `203 / 672 / 900 / 1,449 / 1,716 tok/s` | `414 / 1,841 ms` | `-0.0353 / 0.350 / 28.66%` | **`12 / 12 / 12` (`100%`)** |
+| `GLA-g4 r=384` Fixed (`reg=1e-2`+DCT) | `1,534.7K` (`+15.9%`) | `208 / 719 / 895 / 1,422 / 1,724 tok/s` | `434 / 2,135 ms` | `+0.0295 / 0.212 / 29.05%` | `12 / 12 / 12` (`100%`) |
+| `GLA-g4 r=352` Fixed (`reg=1e-2`+DCT) | `1,636.3K` (`+23.5%`) | `347 / 689 / 860 / 1,246 / 1,657 tok/s` | `423 / 2,048 ms` | `+0.0080 / 0.257 / 29.10%` | `12 / 12 / 12` (`100%`) |
+| `GLA-g4 r=352` Distilled | `1,636.3K` (`+23.5%`) | `359 / 631 / 839 / 1,127 / 1,587 tok/s` | `424 / 2,034 ms` | `+0.0664 / 0.246 / 30.13%` | `12 / 12 / 12` (`100%`) |
+| `GLA-g4 r=256` Fixed (`reg=1e-2`+DCT) | `2,089.5K` (`+57.7%`) | `308 / 565 / 736 / 1,380 / 1,865 tok/s` | `429 / 1,938 ms` | `+0.0649 / 0.396 / 31.15%` | `12 / 12 / 12` (`100%`) |
+| `GLA-g4 r=256` Old (`reg=1e-4`, no DCT) | `2,089.5K` (`+57.7%`) | `256 / 574 / 767 / 1,213 / 1,702 tok/s` | `426 / 1,951 ms` | `+0.0610 / 0.485 / 31.49%` | `12 /  8 / 12` (`88.9%`) |
+
 ## Offline Tools & Configuration Reference
 
 Prebuilt LFS artifacts live under [`weights/inkling2-mini/`](../weights/inkling2-mini/) (`inkling2_fp8_dense_absmax.safetensors`, `inkling2_gla_g4_r256.safetensors`, `dspark_draft/config.json`), and the trained `DFly2-KV` drafter (root `model.safetensors`) + `fp8_dense/` & `gla_g4/` weights are hosted at [`hedgedhog/Inkling-2-Mini-GLA-g4-DFly2`](https://huggingface.co/hedgedhog/Inkling-2-Mini-GLA-g4-DFly2) (on-policy rollout corpus: [`hedgedhog/Inkling-2-Mini-OnPolicy-500M`](https://huggingface.co/datasets/hedgedhog/Inkling-2-Mini-OnPolicy-500M)).
@@ -44,7 +59,8 @@ Prebuilt LFS artifacts live under [`weights/inkling2-mini/`](../weights/inkling2
 Offline artifact generators under [`packages/inkling-v100/tools/`](../packages/inkling-v100/tools/):
 - `prepare_dspark.py --model-dir <ckpt> --out-dir <dir>` — creates the zero-copy DSpark draft directory (`config.json` + symlink to `mtp.safetensors`).
 - `quantize_dense_fp8.py --model-dir <ckpt> --out-dir <dir> --mode absmax` — generates offline per-channel E4M3FN dense weights for `INKLING_FP8_DENSE_PATH`.
-- `calibrate_gla_g4.py --model-dir <ckpt> --out <file.safetensors> [--fp8-path <fp8>]` — calibrates Post-Prologue `GLA-g4 r=256` (+ shared ELR) projectors for `INKLING_GLA_PATH`.
+- `calibrate_gla_g4.py --model-dir <ckpt> --out <file.safetensors> [--rank 256|320|352|384] [--reg 1e-2]` — calibrates damped Q/O + DCT-II Post-Prologue `GLA-g4` (+ shared ELR) projectors for `INKLING_GLA_PATH`.
+- `distill_gla_g4.py --ranks 352,384,320,256` — 4-GPU sequential student-forced STE-FP8 KL distillation for `GLA-g4`.
 - `serve_inkling.sh` / `bench_inkling.py` — launch and benchmark helpers (`DFLY2_DIR=...` or `DSPARK_DIR=...`).
 
 | Env Var | Default | Description |
@@ -63,6 +79,10 @@ Offline artifact generators under [`packages/inkling-v100/tools/`](../packages/i
 | `INKLING_RING_APC_STRIDE` | `512` | Token checkpoint stride for `RingAPC` prefix caching (rounded up to a multiple of `lcm_block_size`). |
 | `INKLING_RING_APC_RETENTION` | `4096` | SWA replay-window retention interval in tokens for branching prefixes (`0` keeps prompt/reply tail windows only for max multi-session capacity). |
 | `INKLING_RING_APC_MAX_SLOTS` | `3072` (`6144` w/ offload) | Max pinned host-RAM conv checkpoints per TP rank for `RingAPC` (lazy-allocated in 64-slot chunks, `1.41 MiB/ckpt`). |
-| `INKLING_GLA_PATH` | `""` | Opt-in calibrated `GLA-g4 r=256` projectors (`weights/inkling2-mini/inkling2_gla_g4_r256.safetensors`; works zero-retrain with `DFly2-KV`). |
-| `INKLING_ELR_GLOBAL_KV` | `0` | Opt-in ELR last-loop KV sharing on `L11, L17` (`1` enables; composable with `INKLING_GLA_PATH` & `DFly2-KV`). |
+| `INKLING_K8V4` | `0` | Opt-in zero-calibration global `K8V4` paged KV (`400 B/tok`, `bs=64/80`, `+17.1%` total / `+25%` global KV; composable with `ELR` for `+79.3%` KV, mutually exclusive with `GLA`). |
+| `INKLING_K8V4_H32` | `1` | Online `H_32` Walsh–Hadamard V rotation for `K8V4` (`1` recommended for Inkling's V channel outliers). |
+| `INKLING_K8V4_SINKS` | `0` | Opt-in Exact-FP8 V side-pool sink token budget (`64` recommended; `0` disables). |
+| `INKLING_K8V4_RECENT` | `0` | Opt-in Exact-FP8 V side-pool recent window budget (`256` recommended; `0` disables). |
+| `INKLING_GLA_PATH` | `""` | Opt-in calibrated `GLA-g4` projectors (`r=256/320/352/384`; works zero-retrain with `DFly2-KV`). |
+| `INKLING_ELR_GLOBAL_KV` | `0` | Opt-in ELR last-loop KV sharing on `L11, L17` (`1` enables; composable with `INKLING_K8V4=1` or `INKLING_GLA_PATH` & `DFly2-KV`). |
 | `INKLING_V100_EXT_DIR` | `<pkg>/_ext` | Directory for compiled CUDA extensions. |

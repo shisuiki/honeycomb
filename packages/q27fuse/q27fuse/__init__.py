@@ -14,9 +14,12 @@ Master switch:
 Opt-in lossy acceleration modes (default OFF):
   - Packed long prefill (Q27_PF_PK=1, optional Q27_PF_H32_PLANE=<dir> for 1-bit BF16 plane):
       Online H_32 Walsh-Hadamard INT4-(1,256) packed NVFP4 MLP (pk_h32.cu) with zero-sync Freivalds guard.
+  - Opt-in K8V4 paged KV cache (Q27_K8V4=1, optional Q27_K8V4_SINKS=64 Q27_K8V4_RECENT=256):
+      400 B/tok (1.28x KV layout, +36% live GPU KV capacity) with exact E4M3FN K8 + symmetric INT4-g32 V4,
+      opt-in Exact-FP8 V side-pool for sinks + recent window (0-spill HMMA.884 attn_k8v4_mq.cu, DFly2-KV & MTP4).
   - TP4-native GLA-g4 KV compression (Q27_GLA_CKPT=<path>):
-      256 B/tok (2.0x) or 320 B/tok (1.6x) FP8 compressed KV with spliced QPN8 qkv_proj and single-read
-      shared-latent HMMA.884 attention (attn_gla_mq.cu).
+      256 B/tok (u192, 2.0x), 320 B/tok (u256, 1.6x), or 384 B/tok (u320, 1.33x) FP8 compressed KV with
+      spliced QPN8 qkv_proj and single-read shared-latent HMMA.884 attention (attn_gla_mq.cu).
 """
 import logging
 import os
@@ -34,12 +37,13 @@ def register():
             log.warning("q27fuse: Q27_SPEC_K is set but Q27_FUSE is unset/0; ignored")
         return
     log.info(
-        "q27fuse: enabled (Q27_FUSE=%s, Q27_SPEC_K=%s, Q27_SPF=%s, Q27_PF_PK=%s, Q27_GLA=%s, Q27_DFLY2=%s)",
+        "q27fuse: enabled (Q27_FUSE=%s, Q27_SPEC_K=%s, Q27_SPF=%s, Q27_PF_PK=%s, Q27_GLA=%s, Q27_K8V4=%s, Q27_DFLY2=%s)",
         os.environ.get("Q27_FUSE"),
         os.environ.get("Q27_SPEC_K", ""),
         os.environ.get("Q27_SPF", "1"),
         os.environ.get("Q27_PF_PK", "0"),
         bool(os.environ.get("Q27_GLA_CKPT", "").strip()),
+        (os.environ.get("Q27_K8V4", "0") or "0").strip() not in ("", "0", "false", "False"),
         bool(os.environ.get("Q27_DFLY2_CKPT", "").strip()),
     )
     from . import apc, draftscreen, gdnv, head, patch, spec_k, tail, tail_mtp
@@ -66,6 +70,10 @@ def register():
         from . import gla
 
         gla.apply()
+    elif (os.environ.get("Q27_K8V4", "0") or "0").strip() not in ("", "0", "false", "False"):
+        from . import k8v4
+
+        k8v4.apply()
 
     if has_dfly2:
         from . import dfly2
