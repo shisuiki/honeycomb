@@ -270,6 +270,40 @@ def test_ring_apc_core_tracker_alignment_and_eviction():
     tr2.on_cpu_key_evicted((20, 0))
     assert not tr2.has_and_touch_cpu((20, 0))
 
+    # Same-step schedule guard prevents concurrent identical-prefix burst from hitting uncommitted blocks
+    tr3 = _RingAPCCoreTracker(anchor_gid=20, anchor_bs=32, stride_tokens=512, max_slots=320)
+    tr3.begin_schedule_step()
+    tr3.on_block_cached(20, 15, 777)
+    assert not tr3.has_and_touch(777)
+    tr3.finish_schedule_step()
+    assert tr3.has_and_touch(777)
+    # Never fabricate phantom CPU checkpoint when provided gpu_block_id has no tracked checkpoint
+    tr3.on_cpu_key_stored((20, "phantom"), gpu_block_id=9999)
+    assert not tr3.has_and_touch_cpu((20, "phantom"))
+    tr3.on_cpu_key_stored((20, "real"), gpu_block_id=777)
+    assert tr3.has_and_touch_cpu((20, "real"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_ring_apc_deferred_gpu_to_cpu_offload_bind():
+    """Verify OffloadingWorker GPU->CPU binds fired before commit_step() are flushed atomically."""
+    dev = torch.device("cuda")
+    rt = _RingConvRuntime(max_num_seqs=4, max_num_tokens=512, device=dev, apc_enabled=True)
+    pool = _RingAPCCheckpointPool(
+        num_layers=1, num_kv_heads=2, raw_head_size=64, dtype=torch.float16, max_slots=16, device=dev
+    )
+    rt._apc_pool = pool
+    stg = pool.ensure_gpu_staging(1)
+    stg[0].fill_(3.25)
+    rt._prefill_ckpt_blocks = [42]
+    assert not pool.bind_gpu_to_cpu(42, 1042)
+    assert rt.has_pending_commit(42)
+    rt.defer_gpu_to_cpu_bind(42, 1042)
+    rt.commit_step()
+    assert pool.has(42) and pool.has_cpu(1042)
+    assert pool.bind_cpu_to_gpu(1042, 88)
+    assert float(pool.get(88)[0, 0, 0, 0].item()) == 3.25
+
 
 if __name__ == "__main__":
     test_ring_apc_core_tracker_alignment_and_eviction()
@@ -277,4 +311,6 @@ if __name__ == "__main__":
     if torch.cuda.is_available():
         test_ring_apc_bit_exact_prefill_and_chunk_boundary()
         print("PASS: test_ring_apc_bit_exact_prefill_and_chunk_boundary (BIT-EXACT 0.0 diff!)")
+        test_ring_apc_deferred_gpu_to_cpu_offload_bind()
+        print("PASS: test_ring_apc_deferred_gpu_to_cpu_offload_bind")
 

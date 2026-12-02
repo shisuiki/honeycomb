@@ -33,6 +33,16 @@
 | **`TS-QJL2(K6V4)`** (`top_frac=0.25`) | **`2,275.0K` (`3.41×`)** | **`200 / 595 / 1,036 / 1,597 / 1,233 tok/s`** | `872 / 4,328 ms` | **`+0.00402 / 0.0131 / 1.17%`** | **`12 / 12 / 12` (`100%`)** |
 | **`K8V4`** (`+ S/R 64/256`) | **`907.2K` (`1.36×`)** | **`191 / 630 / 1,521 / 1,945 / 1,736 tok/s`** | **`845`** `/ 4,114 ms` | **`+0.00028 / 0.0035 / 0.42%`** | **`12 / 12 / 12` (`100%`)** |
 
+## v0.2.1 Concurrent Quality & Native 64 GiB CPU Offload Validation (`C=8` Reasoning / `C=3–4` Long-Ctx & Agentic, `util=0.84`, `max_len=131K`)
+
+| Config (`Qwen3.8-27B-NVFP4`, `v0.2.1`) | GPU KV (+ Native Offload) | Decode `C=1 / 8 / 16` | Warm `8K / 32K` TTFT | GPQA (`C=8`, 120Q) | AIME 25/26 (`C=8`, 60Q) | RULER `32K/64K/96K` (`C=3`) | Extended Suite (`LCB / LB2 / Pi / Aider`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `MTP4 + FP8-KV` Baseline | `644K` + `64 GiB` | `261.8 / 885.3 / 1,397.2` | `~150 / ~300 ms` | `56.67%` | `63.33%` | `100.0%` (`18/18`) | `66.7% / 56.3% / 90% / 95%` |
+| **`MTP4 + K8V4`** *(speed champion)* | **`876K` (`+36%`) + `64 GiB`** | **`264.8 / 851.3 / 1,444.1`** | **`145.6 / 279.3 ms`** | **`60.00%`** | **`65.00%`** | **`100.0%` (`18/18`)** | Exact FP8 K8 (`ΔNLL=+0.00028`) |
+| **`MTP4 + TurboQuant K6V4`** *(balanced champion)* | **`1,045K` (`+62%`) + `64 GiB`** | `235.2 / 772.4 / 1,358.3` | `185.3 / 326.0 ms` | **`60.83%`** | **`71.67%`** | **`100.0%` (`18/18`)** | **`68.8% / 62.5% / 80% / 90%`** *(7-bench avg `76.25%`)* |
+| **`DFly2-KV + TurboQuant K6V4`** *(0-KV drafter)* | **`1,087K` (`+69%`) + `64 GiB`** | `189.1 / 610.5 / 981.1` | `185.4 / 302.2 ms` | **`61.67%`** | **`65.00%`** | **`100.0%` (`18/18`)** | Zero draft KV, `4,176 tok/s` cold `8K` |
+| **`MTP4 + TS-QJL2(K6V4)`** (`top_frac=0.125`) | **`2,205K` (`3.42×`) + Host `K6V4`** | **`246.7 / 874.6 / 1,483.9`** | **`125.8 / 295.5 ms`** | `54.17%` | `60.00%` | **`100.0%` (`18/18`)** | Highest `C=16` throughput & `3.42×` GPU KV |
+
 ## Cross-Framework Benchmarks (`4× V100-SXM2-16GB`, `8K–32K` Mixed KV, `1Cat-vLLM v1.5.4`)
 
 | Framework / Mode | Agentic `8K–32K` (`S=1 / 8 / 12 / 16` Out @ Interactivity) | Cold Prefill (`1×128 / 4×128 / 1×8K / 1×16K / 1×32K`) | `8K–32K` Steady Decode (`C=1 / 8 / 12 / 16`) | Served KV (`32K` Max Seq) | Quality vs Exact NVFP4 (`24.6K` real docs) |
@@ -73,10 +83,10 @@
 | `Q27_TS_HOT_MB` | `256` | Tier-1 GPU Hot-Page `K6V4` LRU cache budget per TP rank (MiB). |
 | `Q27_TS_SINKS` | `64` | Pinned Tier-1 Sink token budget for `TS-QJL2`. |
 | `Q27_TS_RECENT` | `256` | Pinned Tier-1 Recent window budget for `TS-QJL2`. |
-| `Q27_K8V4` | `0` | Opt-in zero-calibration `K8V4` paged KV cache (`400 B/tok`, `+36%` live GPU KV; works with `DFly2-KV` and `MTP4`). |
+| `Q27_K8V4` | `0` | Opt-in zero-calibration `K8V4` paged KV cache (`400 B/tok`, `+36%` live GPU KV, fastest `C1/C16` decode; works with `MTP4`, `DFly2-KV`, and native CPU KV offload). |
 | `Q27_K8V4_H32` | `0` | Opt-in `H_32` Walsh–Hadamard V rotation for `K8V4` (`0` recommended on Q27). |
-| `Q27_K8V4_SINKS` | `0` | Opt-in Exact-FP8 V side-pool sink token budget for `K8V4` (`64` recommended; `0` disables). |
-| `Q27_K8V4_RECENT` | `0` | Opt-in Exact-FP8 V side-pool recent window budget for `K8V4` (`256` recommended; `0` disables). |
+| `Q27_K8V4_SINKS` | `64` | Exact-FP8 V side-pool sink token budget for `K8V4` (`0` disables). |
+| `Q27_K8V4_RECENT` | `256` | Exact-FP8 V side-pool recent window budget for `K8V4` (`0` disables). |
 | `Q27_FUSE_BUILD` | `~/.cache/q27fuse/build` | Directory prefix for compiled CUDA extensions. |
 
 Prebuilt LFS artifacts live under [`weights/qwen3-27b/`](../weights/qwen3-27b/) (`h32_planes/h32_planes_r{0..3}.safetensors`), and the trained `DFly2-KV` drafter (root BF16 `model.safetensors`, quantized `nvfp4_fp8/model.safetensors`) is hosted at [`shisuiki/Qwen3.8-27B-GLA-g4-DFly2`](https://huggingface.co/shisuiki/Qwen3.8-27B-GLA-g4-DFly2) (on-policy rollout corpus: [`hedgedhog/Qwen3.8-27B-OnPolicy-Targeted-250M`](https://huggingface.co/datasets/hedgedhog/Qwen3.8-27B-OnPolicy-Targeted-250M)). Launch helper: [`packages/q27fuse/tools/serve_q27.sh`](../packages/q27fuse/tools/serve_q27.sh).

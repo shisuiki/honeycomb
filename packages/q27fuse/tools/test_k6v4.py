@@ -296,6 +296,19 @@ def run_all_tests() -> None:
     assert torch.equal(out_eager, out_graph), "CUDA graph replay mismatch!"
     print("  PASS Q27 K6V4 FULL CUDA Graph capture & replay bitwise identical!")
 
+    # Verify native CPU KV offload interleaved-layer layout: [num_blocks, num_layers=4, 2, page, 1, HALF_B]
+    kv_off = torch.zeros((num_blocks, 4, 2, page, 1, HALF_B), dtype=torch.uint8, device=dev)
+    kc_off, vc_off = kv_off[:, 1, 0], kv_off[:, 1, 1]
+    assert kc_off.stride(0) == 4 * 2 * page * HALF_B
+    ext.k6v4_prep_write(
+        qkv, pos, q_w1p, k_w1p, cs_cache, slots, kc_off, vc_off, q_out,
+        None, None, None, None, None, None, None, None, 0, 0, 0, 0, eps, k_scale, v_scale, seed_k, seed_v,
+    )
+    out_off = torch.empty_like(q_g)
+    ext.attn_k6v4_mq(q_g, kc_off, vc_off, block_table, lens_g, out_off, po_g, pml_g, scale, k_scale, v_scale, 5, 8, 1, seed_k, seed_v, gate_g, None, None, None, None)
+    assert torch.isfinite(out_off).all(), "Native offload stride output non-finite!"
+    print(f"  PASS Q27 K6V4 native CPU offload interleaved stride (s0={kc_off.stride(0)})!")
+
     # Quick kernel latency microbench (L=8192, B=1/8/16, Q=1/5) vs K8V4 & FP8
     print("\n--- Q27 K6V4 Kernel Microbench (L=8192) ---")
     L_mb = 8192

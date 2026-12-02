@@ -4,7 +4,7 @@
 
 A collection of optimized multi-kernels and model-specific serving packages for Volta (`sm_70`) — pairing trained zero-KV `DFly2-KV` speculative drafters with zero-calibration `TurboQuant K6V4` / tiered `TS-QJL2(K6V4)` KV compression and host-level V100 ops tooling on top of unmodified `1Cat-vLLM v1.5.4`.
 
-- **Release**: [`v0.2.0`](https://github.com/shisuiki/honeycomb/releases/tag/v0.2.0) · [github.com/shisuiki/honeycomb](https://github.com/shisuiki/honeycomb)
+- **Release**: [`v0.2.1`](https://github.com/shisuiki/honeycomb/releases/tag/v0.2.1) · [github.com/shisuiki/honeycomb](https://github.com/shisuiki/honeycomb)
 - **Checkpoints & Drafters**: [`shisuiki/Qwen3.8-27B-GLA-g4-DFly2`](https://huggingface.co/shisuiki/Qwen3.8-27B-GLA-g4-DFly2) · [`shisuiki/Inkling-2-Mini-GLA-g4-DFly2`](https://huggingface.co/shisuiki/Inkling-2-Mini-GLA-g4-DFly2)
 - **On-Policy Rollout Datasets**: [`hedgedhog/Qwen3.8-27B-OnPolicy-Targeted-250M`](https://huggingface.co/datasets/hedgedhog/Qwen3.8-27B-OnPolicy-Targeted-250M) · [`hedgedhog/Inkling-2-Mini-OnPolicy-500M`](https://huggingface.co/datasets/hedgedhog/Inkling-2-Mini-OnPolicy-500M)
 

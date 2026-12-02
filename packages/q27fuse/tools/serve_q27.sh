@@ -17,11 +17,11 @@
 #   Q27_TS_QJL2=0          Opt-in Tiered Two-Stage QJL2(K6V4) KV cache (144 B/tok GPU index, 3.41x live GPU KV + host-RAM K6V4 mirror)
 #   Q27_TS_TOP_FRAC=0.125  Stage-2 K6V4 page upgrade budget for TS-QJL2 (0.125 or 0.25)
 #   Q27_TS_HOT_MB=256      Tier-1 GPU hot-page K6V4 LRU cache size per TP rank (MiB)
-#   Q27_K8V4=0             Opt-in K8V4 paged KV cache (400 B/tok, 1.28x vs FP8; +36% live GPU KV)
+#   Q27_K8V4=0             Opt-in K8V4 paged KV cache (400 B/tok, 1.28x vs FP8; +36% live GPU KV, fastest C1/C16, native CPU offload compatible)
 #   Q27_K8V4_H32=0         Opt-in H_32 Walsh-Hadamard V rotation for K8V4 (default: 0)
-#   Q27_K8V4_SINKS=0       Opt-in Exact-FP8 V side-pool sink token count for K8V4 (e.g. 64; 0 disables)
-#   Q27_K8V4_RECENT=0      Opt-in Exact-FP8 V side-pool recent window tokens for K8V4 (e.g. 256; 0 disables)
-#   KV_OFFLOAD_GB=0        Optional native Host RAM KV cache tier in GiB (e.g. 64 => --kv-offloading-backend native --kv-offloading-size 64)
+#   Q27_K8V4_SINKS=64      Exact-FP8 V side-pool sink token count for K8V4 (default: 64; 0 disables)
+#   Q27_K8V4_RECENT=256    Exact-FP8 V side-pool recent window tokens for K8V4 (default: 256; 0 disables)
+#   KV_OFFLOAD_GB=0        Optional native Host RAM KV cache tier in GiB (e.g. 64 => --kv-offloading-backend native --kv-offloading-size 64; works with FP8, K8V4, and K6V4)
 set -euo pipefail
 
 MODEL_DIR="${MODEL_DIR:-${1:-}}"

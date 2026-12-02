@@ -11,8 +11,8 @@ Storage layout inside standard vLLM kv_cache [num_blocks, 2, page, Hkv, 200] uin
 Environment flags:
   Q27_K8V4=1            Enable K8V4 paged KV cache (default 0)
   Q27_K8V4_H32=0        Enable online H_32 Walsh-Hadamard smoothing on V (default 0 on Q27; 0 overhead in PV loop)
-  Q27_K8V4_SINKS=0      Keep first S tokens (rounded to multiple of 32) in exact FP8 V via ExactVPool (e.g. 64)
-  Q27_K8V4_RECENT=0     Keep last W tokens/seq (rounded to multiple of 32) in exact FP8 V via ExactVPool (e.g. 256)
+  Q27_K8V4_SINKS=64     Keep first S tokens (rounded to multiple of 32) in exact FP8 V via ExactVPool (0 disables)
+  Q27_K8V4_RECENT=256   Keep last W tokens/seq (rounded to multiple of 32) in exact FP8 V via ExactVPool (0 disables)
   Q27_K8V4_MTP=1        Also compress MTP0 drafter KV cache (default 1; keeps hybrid allocator aligned)
   Q27_K8V4_POOL_SLOTS=0 Optional override for ExactVPool total 32-token tile slots per layer (0 = auto)
   Q27_K8V4_S=128        Max KV split count (default 128)
@@ -51,12 +51,12 @@ def use_h32() -> bool:
 
 
 def sinks_cfg() -> int:
-    v = int(os.environ.get("Q27_K8V4_SINKS", "0") or "0")
+    v = int(os.environ.get("Q27_K8V4_SINKS", "64") or "0")
     return ((v + 31) & ~31) if v > 0 else 0
 
 
 def recent_cfg() -> int:
-    v = int(os.environ.get("Q27_K8V4_RECENT", "0") or "0")
+    v = int(os.environ.get("Q27_K8V4_RECENT", "256") or "0")
     return ((v + 31) & ~31) if v > 0 else 0
 
 
@@ -434,8 +434,12 @@ def _make_k8v4_impl_forward(owner_mod):
             if Q == 1:
                 per_row_lens = seq_lens
             else:
-                offs = _get_offsets(dev, Q)
-                per_row_lens = (seq_lens[:, None] + offs[None, :]).clamp_(min=0).reshape(-1).contiguous()
+                smallq_lens = getattr(attn_metadata, "smallq_decode_seq_lens", None)
+                if smallq_lens is not None and int(smallq_lens.shape[0]) >= N:
+                    per_row_lens = smallq_lens[:N].contiguous()
+                else:
+                    offs = _get_offsets(dev, Q)
+                    per_row_lens = (seq_lens[:, None] + offs[None, :]).clamp_(min=0).reshape(-1).contiguous()
 
             # 2. Split-KV HMMA.884 K8V4 attention + fused H_32 unrotation + fused sigmoid gate!
             S_req = _pick_splits(B_bt, Q)
@@ -449,21 +453,21 @@ def _make_k8v4_impl_forward(owner_mod):
 
         # ---- Route B: Cold / Warm / Chunked Prefill ----
         has_prefix = _kv_layout.has_prefix_context(attn_metadata)
-        num_actual = int(attn_metadata.num_actual_tokens)
+        num_actual = min(int(attn_metadata.num_actual_tokens), N)
         qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
         qsl = qsl_cpu if qsl_cpu is not None else attn_metadata.query_start_loc.cpu()
+        qsl = _kv_layout.normalize_query_start_loc_for_available_tokens(qsl, num_actual)
         num_seqs = len(qsl) - 1
+
+        # Exact GPU seq_lens (never rely on seq_lens_cpu, which may be an upper bound under async spec!)
+        seq_lens_gpu = attn_metadata.seq_lens[:num_seqs].contiguous() if num_seqs > 0 else attn_metadata.seq_lens[:0]
+        seq_lens_exact_cpu = seq_lens_gpu.cpu() if (has_prefix or (recent > 0 and em is not None)) else None
 
         # Build per-token seq_lens for ExactVPool recent window during prefill
         tok_seq_lens = None
-        if recent > 0 and em is not None:
-            seq_lens_cpu = getattr(attn_metadata, "seq_lens_cpu", None)
-            if seq_lens_cpu is None:
-                seq_lens_cpu = attn_metadata.seq_lens[:num_seqs].cpu()
-            else:
-                seq_lens_cpu = seq_lens_cpu[:num_seqs]
+        if recent > 0 and em is not None and num_seqs > 0:
             q_lens_cpu = qsl[1:] - qsl[:-1]
-            tsl = torch.repeat_interleave(seq_lens_cpu.to(torch.int32), q_lens_cpu.to(torch.int64))
+            tsl = torch.repeat_interleave(seq_lens_exact_cpu.to(torch.int32), q_lens_cpu.to(torch.int64))
             if tsl.numel() < N:
                 pad = torch.zeros((N - tsl.numel(),), dtype=torch.int32)
                 tsl = torch.cat([tsl, pad], dim=0)
@@ -516,24 +520,20 @@ def _make_k8v4_impl_forward(owner_mod):
             eps, k_scale, v_scale, h32,
         )
 
-        seq_lens_gpu = attn_metadata.seq_lens[:num_seqs].contiguous()
-        seq_lens_cpu = getattr(attn_metadata, "seq_lens_cpu", None)
-        if seq_lens_cpu is None:
-            seq_lens_cpu = seq_lens_gpu.cpu()
-        else:
-            seq_lens_cpu = seq_lens_cpu[:num_seqs]
         cu_kv_cpu = torch.zeros((num_seqs + 1,), dtype=torch.int32)
-        torch.cumsum(seq_lens_cpu, dim=0, out=cu_kv_cpu[1:])
+        if num_seqs > 0:
+            torch.cumsum(seq_lens_exact_cpu, dim=0, out=cu_kv_cpu[1:])
         total_kv = int(cu_kv_cpu[-1].item())
         cu_kv_gpu = cu_kv_cpu.to(dev, non_blocking=True)
 
         k_all = torch.empty((total_kv, 1, 256), dtype=dtype, device=dev)
         v_all = torch.empty((total_kv, 1, 256), dtype=dtype, device=dev)
-        ext.k8v4_gather_dequant(
-            k_cache, v_cache, attn_metadata.block_table[:num_seqs],
-            seq_lens_gpu, cu_kv_gpu, k_all, v_all,
-            k_scale, v_scale, h32, em, es, ev,
-        )
+        if total_kv > 0:
+            ext.k8v4_gather_dequant(
+                k_cache, v_cache, attn_metadata.block_table[:num_seqs],
+                seq_lens_gpu, cu_kv_gpu, k_all, v_all,
+                k_scale, v_scale, h32, em, es, ev,
+            )
 
         flash_attn_func = _ops.get_flash_ops()[0]
         for b_i in range(num_seqs):
@@ -541,7 +541,10 @@ def _make_k8v4_impl_forward(owner_mod):
             qe = int(qsl[b_i + 1].item())
             ks = int(cu_kv_cpu[b_i].item())
             ke = int(cu_kv_cpu[b_i + 1].item())
-            if qe <= qs or ke <= ks:
+            if qe <= qs:
+                continue
+            if ke <= ks:
+                output[qs:qe].zero_()
                 continue
             flash_attn_func(
                 q_full[qs:qe].unsqueeze(0),
@@ -551,6 +554,8 @@ def _make_k8v4_impl_forward(owner_mod):
                 causal=True,
                 out=output[qs:qe].unsqueeze(0),
             )
+        if num_actual < N:
+            output[num_actual:].zero_()
         ext.k8v4_gate_only(output, qkv, output)
         return output
 

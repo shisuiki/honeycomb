@@ -414,6 +414,9 @@ class _RingConvRuntime:
         self._ckpt_req_slots: torch.Tensor | None = None
         self._prefill_ckpt_blocks: list[int] = []
         self._post_ring_saves: list[tuple[int, int, int]] = []  # (req_slot, b_pos, phys_block_id)
+        # Deferred (gpu_block_id, cpu_block_id) binds requested by OffloadingWorker.transfer_async
+        # during execute_model() before commit_step() flushes newly captured checkpoints into _apc_pool.
+        self._pending_gpu_to_cpu_binds: list[tuple[int, int]] = []
 
     def register_layer(self, layer: InklingConvState) -> int:
         idx = len(self.layers)
@@ -561,6 +564,7 @@ class _RingConvRuntime:
         # Reset per-step RingAPC capture plans
         self._prefill_ckpt_blocks.clear()
         self._post_ring_saves.clear()
+        self._pending_gpu_to_cpu_binds.clear()
         ckpt_staging: torch.Tensor | None = None
         num_ckpt_writes = 0
 
@@ -713,6 +717,15 @@ class _RingConvRuntime:
     def discard_pending(self) -> None:
         self._prefill_ckpt_blocks.clear()
         self._post_ring_saves.clear()
+        self._pending_gpu_to_cpu_binds.clear()
+
+    def has_pending_commit(self, phys_block_id: int) -> bool:
+        if phys_block_id in self._prefill_ckpt_blocks:
+            return True
+        return any(pid == phys_block_id for _, _, pid in self._post_ring_saves)
+
+    def defer_gpu_to_cpu_bind(self, gpu_block_id: int, cpu_block_id: int) -> None:
+        self._pending_gpu_to_cpu_binds.append((gpu_block_id, cpu_block_id))
 
     def commit_step(self) -> None:
         """Persist planned stride checkpoints to pinned host RAM right after forward/graph replay."""
@@ -720,6 +733,7 @@ class _RingConvRuntime:
         if pool is None:
             self._prefill_ckpt_blocks.clear()
             self._post_ring_saves.clear()
+            self._pending_gpu_to_cpu_binds.clear()
             return
 
         # 1. Commit checkpoints captured in-flight during eager long prefill.
@@ -750,6 +764,12 @@ class _RingConvRuntime:
                             staging[0, l_idx, t_i].copy_(src_cache[:, r_slot, :])
                 pool.put_from_gpu(phys_id, staging[0])
             self._post_ring_saves.clear()
+
+        # 3. Flush GPU -> CPU offload bindings that fired inside execute_model() before commit_step().
+        if self._pending_gpu_to_cpu_binds:
+            for g_id, c_id in self._pending_gpu_to_cpu_binds:
+                pool.bind_gpu_to_cpu(g_id, c_id)
+            self._pending_gpu_to_cpu_binds.clear()
 
 
 _RING_RUNTIME_BY_DEV: dict[torch.device, _RingConvRuntime] = {}
@@ -795,6 +815,18 @@ class _RingAPCCoreTracker:
         self._slot_gpu: dict[int, set[int]] = {}
         self._slot_cpu: dict[int, set[object]] = {}
         self._lru: OrderedDict[int, None] = OrderedDict()
+        # Blocks newly cached during the current Scheduler.schedule() step have not yet
+        # executed on GPU / committed checkpoints; disallow same-step prefix hits on them.
+        self._in_schedule: bool = False
+        self._pending_this_step: set[int] = set()
+
+    def begin_schedule_step(self) -> None:
+        self._in_schedule = True
+        self._pending_this_step.clear()
+
+    def finish_schedule_step(self) -> None:
+        self._in_schedule = False
+        self._pending_this_step.clear()
 
     def raise_max_slots(self, worker_max_slots: int) -> None:
         self.max_slots = max(self.max_slots, max(64, worker_max_slots - RING_APC_CORE_MARGIN))
@@ -853,11 +885,16 @@ class _RingAPCCoreTracker:
         slot = self._alloc_slot()
         self._gpu_to_slot[block_id] = slot
         self._slot_gpu[slot].add(block_id)
+        if self._in_schedule:
+            self._pending_this_step.add(block_id)
 
     def on_block_evicted(self, block_id: int) -> None:
+        self._pending_this_step.discard(block_id)
         self._detach_gpu(block_id)
 
     def has_and_touch(self, block_id: int) -> bool:
+        if block_id in self._pending_this_step:
+            return False
         slot = self._gpu_to_slot.get(block_id)
         if slot is None:
             return False
@@ -879,6 +916,10 @@ class _RingAPCCoreTracker:
             return
         if existing_cpu_slot is not None:
             self._lru.move_to_end(existing_cpu_slot)
+            return
+        if gpu_block_id is not None:
+            # Source GPU block ID was provided but has no tracked checkpoint: never fabricate
+            # a phantom CPU checkpoint that the worker's bind_gpu_to_cpu() cannot satisfy.
             return
         slot = self._alloc_slot()
         self._cpu_to_slot[offload_key] = slot
@@ -1098,6 +1139,26 @@ def _install_ring_apc_engine_core_hooks() -> None:
 
     _wrap_find_longest(HybridKVCacheCoordinator)
     _wrap_find_longest(UnitaryKVCacheCoordinator)
+    try:
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        if not getattr(Scheduler.schedule, "_inkling_ring_apc", False):
+            orig_schedule = Scheduler.schedule
+
+            def _wrapped_schedule(self, *args, **kwargs):
+                tracker = _ACTIVE_CORE_TRACKER
+                if tracker is not None:
+                    tracker.begin_schedule_step()
+                try:
+                    return orig_schedule(self, *args, **kwargs)
+                finally:
+                    if tracker is not None:
+                        tracker.finish_schedule_step()
+
+            _wrapped_schedule._inkling_ring_apc = True  # type: ignore[attr-defined]
+            Scheduler.schedule = _wrapped_schedule
+    except ImportError:
+        pass
     _install_ring_apc_offload_scheduler_hooks()
 
 
@@ -1280,7 +1341,9 @@ def _install_ring_apc_offload_worker_hooks() -> None:
                         g_ids = src_spec.block_ids[off : off + cnt]
                         c_ids = dst_spec.block_ids[off : off + cnt]
                         for g_id, c_id in zip(g_ids, c_ids):
-                            pool.bind_gpu_to_cpu(int(g_id), int(c_id))
+                            gi, ci = int(g_id), int(c_id)
+                            if not pool.bind_gpu_to_cpu(gi, ci) and rt.has_pending_commit(gi):
+                                rt.defer_gpu_to_cpu_bind(gi, ci)
                 elif dst_gs is not None and src_gs is None and gid < len(dst_gs):
                     # CPU -> GPU load: bind freshly allocated GPU block IDs to offloaded slots.
                     cnt = int(dst_gs[gid])

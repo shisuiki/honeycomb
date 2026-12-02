@@ -481,8 +481,12 @@ def _make_ts_impl_forward(owner_mod):
             if Q == 1:
                 per_row_lens = seq_lens
             else:
-                offs = _get_offsets(dev, Q)
-                per_row_lens = (seq_lens[:, None] + offs[None, :]).clamp_(min=0).reshape(-1).contiguous()
+                smallq_lens = getattr(attn_metadata, "smallq_decode_seq_lens", None)
+                if smallq_lens is not None and int(smallq_lens.shape[0]) >= N:
+                    per_row_lens = smallq_lens[:N].contiguous()
+                else:
+                    offs = _get_offsets(dev, Q)
+                    per_row_lens = (seq_lens[:, None] + offs[None, :]).clamp_(min=0).reshape(-1).contiguous()
 
             S_req = _pick_splits(B_bt, Q)
             ext.attn_ts_qjl2_mq(
@@ -498,20 +502,20 @@ def _make_ts_impl_forward(owner_mod):
 
         # ---- Route B: Cold / Warm / Chunked Prefill ----
         has_prefix = _kv_layout.has_prefix_context(attn_metadata)
-        num_actual = int(attn_metadata.num_actual_tokens)
+        num_actual = min(int(attn_metadata.num_actual_tokens), N)
         qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
         qsl = qsl_cpu if qsl_cpu is not None else attn_metadata.query_start_loc.cpu()
+        qsl = _kv_layout.normalize_query_start_loc_for_available_tokens(qsl, num_actual)
         num_seqs = len(qsl) - 1
 
+        # Exact GPU seq_lens (never rely on seq_lens_cpu, which may be an upper bound under async spec!)
+        seq_lens_gpu = attn_metadata.seq_lens[:num_seqs].contiguous() if num_seqs > 0 else attn_metadata.seq_lens[:0]
+        seq_lens_exact_cpu = seq_lens_gpu.cpu() if (has_prefix or recent > 0) else None
+
         tok_seq_lens = None
-        if recent > 0:
-            seq_lens_cpu = getattr(attn_metadata, "seq_lens_cpu", None)
-            if seq_lens_cpu is None:
-                seq_lens_cpu = attn_metadata.seq_lens[:num_seqs].cpu()
-            else:
-                seq_lens_cpu = seq_lens_cpu[:num_seqs]
+        if recent > 0 and num_seqs > 0:
             q_lens_cpu = qsl[1:] - qsl[:-1]
-            tsl = torch.repeat_interleave(seq_lens_cpu.to(torch.int32), q_lens_cpu.to(torch.int64))
+            tsl = torch.repeat_interleave(seq_lens_exact_cpu.to(torch.int32), q_lens_cpu.to(torch.int64))
             if tsl.numel() < N:
                 tsl = torch.cat([tsl, torch.zeros((N - tsl.numel(),), dtype=torch.int32)], dim=0)
             tok_seq_lens = tsl[:N].to(dev, non_blocking=True)
@@ -554,25 +558,21 @@ def _make_ts_impl_forward(owner_mod):
             eps, k_scale, v_scale, seed_k, seed_qjl, seed_v,
         )
 
-        seq_lens_gpu = attn_metadata.seq_lens[:num_seqs].contiguous()
-        seq_lens_cpu = getattr(attn_metadata, "seq_lens_cpu", None)
-        if seq_lens_cpu is None:
-            seq_lens_cpu = seq_lens_gpu.cpu()
-        else:
-            seq_lens_cpu = seq_lens_cpu[:num_seqs]
         cu_kv_cpu = torch.zeros((num_seqs + 1,), dtype=torch.int32)
-        torch.cumsum(seq_lens_cpu, dim=0, out=cu_kv_cpu[1:])
+        if num_seqs > 0:
+            torch.cumsum(seq_lens_exact_cpu, dim=0, out=cu_kv_cpu[1:])
         total_kv = int(cu_kv_cpu[-1].item())
         cu_kv_gpu = cu_kv_cpu.to(dev, non_blocking=True)
 
         k_all = torch.empty((total_kv, 1, 256), dtype=dtype, device=dev)
         v_all = torch.empty((total_kv, 1, 256), dtype=dtype, device=dev)
-        ext.ts_qjl2_gather_dequant(
-            k_cache, v_cache, hk, gk, hm, hs,
-            attn_metadata.block_table[:num_seqs],
-            seq_lens_gpu, cu_kv_gpu, k_all, v_all,
-            k_scale, v_scale, seed_k, seed_v,
-        )
+        if total_kv > 0:
+            ext.ts_qjl2_gather_dequant(
+                k_cache, v_cache, hk, gk, hm, hs,
+                attn_metadata.block_table[:num_seqs],
+                seq_lens_gpu, cu_kv_gpu, k_all, v_all,
+                k_scale, v_scale, seed_k, seed_v,
+            )
 
         flash_attn_func = _ops.get_flash_ops()[0]
         for b_i in range(num_seqs):
@@ -580,7 +580,10 @@ def _make_ts_impl_forward(owner_mod):
             qe = int(qsl[b_i + 1].item())
             ks = int(cu_kv_cpu[b_i].item())
             ke = int(cu_kv_cpu[b_i + 1].item())
-            if qe <= qs or ke <= ks:
+            if qe <= qs:
+                continue
+            if ke <= ks:
+                output[qs:qe].zero_()
                 continue
             flash_attn_func(
                 q_full[qs:qe].unsqueeze(0),
@@ -590,6 +593,8 @@ def _make_ts_impl_forward(owner_mod):
                 causal=True,
                 out=output[qs:qe].unsqueeze(0),
             )
+        if num_actual < N:
+            output[num_actual:].zero_()
         ext.ts_qjl2_gate_only(output, qkv, output)
         return output
 

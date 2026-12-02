@@ -1517,12 +1517,14 @@ static void check_k6v4_cache_pair(const torch::Tensor& k_cache, const torch::Ten
   Hkv = k_cache.size(2);
   TORCH_CHECK(page > 0 && (page % TILE) == 0, fn, ": page size must be a positive multiple of 32, got ", page);
   const int64_t half_slab = page * Hkv * HALF_B;
-  TORCH_CHECK(k_cache.stride(2) == HALF_B && k_cache.stride(1) == Hkv * HALF_B, fn,
-              ": inner KV layout must be contiguous [page, Hkv, 168]");
+  TORCH_CHECK((Hkv == 1 || k_cache.stride(2) == HALF_B) && k_cache.stride(1) == Hkv * HALF_B &&
+                  (Hkv == 1 || v_cache.stride(2) == HALF_B) && v_cache.stride(1) == Hkv * HALF_B,
+              fn, ": inner KV layout must be contiguous [page, Hkv, 168]");
+  const int64_t s0 = k_cache.stride(0);
   TORCH_CHECK(v_cache.data_ptr<uint8_t>() == k_cache.data_ptr<uint8_t>() + half_slab &&
-                  k_cache.stride(0) == 2 * half_slab && v_cache.stride(0) == 2 * half_slab,
-              fn, ": k_cache and v_cache must be contiguous slices kv_cache[:,0] and kv_cache[:,1]");
-  blk_stride = 2 * half_slab;
+                  s0 >= 2 * half_slab && v_cache.stride(0) == s0 && (s0 & 15) == 0,
+              fn, ": k_cache and v_cache must be contiguous K/V halves with 16B-aligned block stride >= 2*half_slab");
+  blk_stride = s0;
 }
 
 }  // namespace

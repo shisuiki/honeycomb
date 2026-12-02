@@ -300,6 +300,25 @@ def run_all_tests() -> None:
     assert torch.equal(out_eager, out_graph), "CUDA graph replay mismatch!"
     print("  PASS Q27 TS-QJL2 FULL CUDA Graph capture & replay bitwise identical!")
 
+    # Verify native CPU KV offload interleaved-layer layout: [num_blocks, num_layers=4, 2, page, 1, HALF_B]
+    kv_off = torch.zeros((num_blocks, 4, 2, page, 1, HALF_B), dtype=torch.uint8, device=dev)
+    kc_off, vc_off = kv_off[:, 3, 0], kv_off[:, 3, 1]
+    assert kc_off.stride(0) == 4 * 2 * page * HALF_B
+    ext.ts_qjl2_prep_write(
+        qkv, pos, q_w1p, k_w1p, cs_cache, slots, kc_off, vc_off, q_out,
+        None, None, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig, hot_ref, hot_cursors, tsl,
+        sinks, recent, n_sink, n_rec, eps, k_scale, v_scale, sk, sq, sv,
+    )
+    out_off = torch.empty_like(q_test)
+    ext.attn_ts_qjl2_mq(
+        q_test, kc_off, vc_off, block_table, lens_t, out_off, po, pml,
+        p_sc, p_sl, p_mp, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+        hot_ref, hot_cursors, None, scale, k_scale, v_scale, Q, 8, 1,
+        sinks, recent, 0.125, n_sink, n_rec, n_cold, sk, sq, sv, gate_qkv, None,
+    )
+    assert torch.isfinite(out_off).all(), "Native offload stride output non-finite!"
+    print(f"  PASS Q27 TS-QJL2 native CPU offload interleaved stride (s0={kc_off.stride(0)})!")
+
     # 5. Kernel microbench at L=8192 (warm GPU hot cache vs cold miss!)
     print("\n--- Q27 TS-QJL2(K6V4) Kernel Microbench (L=8192, top_frac=0.125, warm hot-cache) ---")
     L_mb, page_mb = 8192, 512

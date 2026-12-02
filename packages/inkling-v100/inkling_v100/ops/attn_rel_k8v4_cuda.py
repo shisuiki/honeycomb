@@ -45,12 +45,12 @@ def k8v4_h32_enabled() -> bool:
 
 
 def k8v4_sinks_cfg() -> int:
-    v = int(os.environ.get("INKLING_K8V4_SINKS", "0") or "0")
+    v = int(os.environ.get("INKLING_K8V4_SINKS", "64") or "0")
     return ((v + ETILE - 1) & ~(ETILE - 1)) if v > 0 else 0
 
 
 def k8v4_recent_cfg() -> int:
-    v = int(os.environ.get("INKLING_K8V4_RECENT", "0") or "0")
+    v = int(os.environ.get("INKLING_K8V4_RECENT", "256") or "0")
     return ((v + ETILE - 1) & ~(ETILE - 1)) if v > 0 else 0
 
 
