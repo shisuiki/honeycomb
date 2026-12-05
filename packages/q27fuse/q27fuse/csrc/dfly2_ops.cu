@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "tp4_dp.cuh"
+
 namespace {
 
 constexpr int H_DIM = 5120;
@@ -681,7 +683,8 @@ constexpr int PACK_EMB_STRIDE = 8 + H_DIM;   // 5128 fp16s (10256 B, 16-byte ali
 __global__ void __launch_bounds__(256)
 k_pick_pack_with_embed(
     const float* __restrict__ pairs,         // [B, 2] (val_f32, global_tok_f32)
-    const __half* __restrict__ emb_w,        // [V_shard, 5120] fp16
+    const __half* __restrict__ emb_w,        // [V_shard, 5120] fp16 (unused when uva_ptr_gpu != nullptr)
+    const int64_t* __restrict__ uva_ptr_gpu, // optional [1] GPU buffer holding UVA pinned-host base ptr
     const __half* __restrict__ hc_enorm_w,   // [5120] fp16 (zero-centered Gemma norm)
     __half* __restrict__ packed_out,         // [world, B, 5128] fp16
     int emb_vstart,
@@ -723,18 +726,28 @@ k_pick_pack_with_embed(
   }
   __syncthreads();
 
-  const __half2* e2 = reinterpret_cast<const __half2*>(emb_w + (int64_t)s_lid * H_DIM);
+  const __half* emb_base = uva_ptr_gpu
+      ? reinterpret_cast<const __half*>((uintptr_t)(*uva_ptr_gpu))
+      : emb_w;
+  const __half2* e2 = reinterpret_cast<const __half2*>(emb_base + (int64_t)s_lid * H_DIM);
   const __half2* w2 = reinterpret_cast<const __half2*>(hc_enorm_w);
   __half2* o2 = reinterpret_cast<__half2*>(dst + 8);
 
+  // Single-pass load into registers (halves PCIe UVA traffic and HBM traffic)
+  __half2 ev[10];
   float ss = 0.f;
-  for (int i = tid; i < H_DIM / 2; i += 256) {
-    const float2 v = __half22float2(e2[i]);
+#pragma unroll
+  for (int k = 0; k < 10; k++) {
+    const int i = k * 256 + tid;
+    ev[k] = e2[i];
+    const float2 v = __half22float2(ev[k]);
     ss = fmaf(v.x, v.x, fmaf(v.y, v.y, ss));
   }
   const float inv = rsqrtf(bsum256(ss, sm) * (1.0f / (float)H_DIM) + eps);
-  for (int i = tid; i < H_DIM / 2; i += 256) {
-    const float2 xf = __half22float2(e2[i]);
+#pragma unroll
+  for (int k = 0; k < 10; k++) {
+    const int i = k * 256 + tid;
+    const float2 xf = __half22float2(ev[k]);
     const float2 wf = __half22float2(w2[i]);
     o2[i] = __floats2half2_rn(xf.x * inv * (1.0f + wf.x), xf.y * inv * (1.0f + wf.y));
   }
@@ -801,6 +814,197 @@ k_unpack_tok_and_inp_c(
       d2[i] = __floats2half2_rn(xf.x * inv * (1.0f + wf.x), xf.y * inv * (1.0f + wf.y));
     }
   }
+}
+
+// =================================================================================================
+// 14. DFly2 V2: Batched Stage C Init Prep (hoists ALL hc_hidden_norm[0..K_active] + e0_norm in 1 launch!)
+//     Grid: (B, K_active + 2), Block: 256:
+//       by == 0            -> hidden_norm(h_bb[b*6 + 0]) -> inp0_c[b, 0:5120]
+//       by == 1..K_active  -> hidden_norm(h_bb[b*6 + by]) -> h_norm_all[(by - 1) * B + b, 0:5120]
+//       by == K_active + 1 -> embed_norm(e0[b]) -> e_norm_c[b, :] AND inp0_c[b, 5120:10240]
+// =================================================================================================
+__global__ void __launch_bounds__(256)
+k_stage_c_prep_init(
+    const __half* __restrict__ h_bb,
+    const __half* __restrict__ e0,
+    const __half* __restrict__ h_norm_w,
+    const __half* __restrict__ e_norm_w,
+    __half* __restrict__ h_norm_all,   // [K_active, B, 5120] slot-major!
+    __half* __restrict__ e_norm_c,     // [B, 5120]
+    __half* __restrict__ inp0_c,       // [B, 10240]
+    int B,
+    int K_active,
+    float eps) {
+  __shared__ float sm[8];
+  const int b = blockIdx.x;
+  const int by = blockIdx.y;
+  const int tid = threadIdx.x;
+
+  const bool is_e = (by == K_active + 1);
+  const __half* src = is_e ? (e0 + (int64_t)b * H_DIM) : (h_bb + (int64_t)(b * BLK + by) * H_DIM);
+  const __half* w = is_e ? e_norm_w : h_norm_w;
+
+  const __half2* s2 = reinterpret_cast<const __half2*>(src);
+  __half2 xv[10];
+  float ss = 0.f;
+#pragma unroll
+  for (int k = 0; k < 10; k++) {
+    const int i = k * 256 + tid;
+    xv[k] = s2[i];
+    const float2 v = __half22float2(xv[k]);
+    ss = fmaf(v.x, v.x, fmaf(v.y, v.y, ss));
+  }
+  const float inv = rsqrtf(bsum256(ss, sm) * (1.0f / (float)H_DIM) + eps);
+  const __half2* w2 = reinterpret_cast<const __half2*>(w);
+
+  if (is_e) {
+    __half2* d_en = reinterpret_cast<__half2*>(e_norm_c + (int64_t)b * H_DIM);
+    __half2* d_i0 = reinterpret_cast<__half2*>(inp0_c + (int64_t)b * (2 * H_DIM) + H_DIM);
+#pragma unroll
+    for (int k = 0; k < 10; k++) {
+      const int i = k * 256 + tid;
+      const float2 xf = __half22float2(xv[k]);
+      const float2 wf = __half22float2(w2[i]);
+      const __half2 ov = __floats2half2_rn(xf.x * inv * (1.0f + wf.x), xf.y * inv * (1.0f + wf.y));
+      d_en[i] = ov;
+      d_i0[i] = ov;
+    }
+  } else {
+    __half2* dst = (by == 0)
+        ? reinterpret_cast<__half2*>(inp0_c + (int64_t)b * (2 * H_DIM))
+        : reinterpret_cast<__half2*>(h_norm_all + (int64_t)((by - 1) * B + b) * H_DIM);
+#pragma unroll
+    for (int k = 0; k < 10; k++) {
+      const int i = k * 256 + tid;
+      const float2 xf = __half22float2(xv[k]);
+      const float2 wf = __half22float2(w2[i]);
+      dst[i] = __floats2half2_rn(xf.x * inv * (1.0f + wf.x), xf.y * inv * (1.0f + wf.y));
+    }
+  }
+}
+
+// Standalone embed norm for fallback path when !use_dp_emb
+__global__ void __launch_bounds__(256)
+k_stage_c_norm_e(
+    const __half* __restrict__ e_prev,
+    const __half* __restrict__ e_norm_w,
+    __half* __restrict__ e_norm_out,
+    float eps) {
+  __shared__ float sm[8];
+  const int b = blockIdx.x;
+  const int tid = threadIdx.x;
+  const __half2* s2 = reinterpret_cast<const __half2*>(e_prev + (int64_t)b * H_DIM);
+  const __half2* w2 = reinterpret_cast<const __half2*>(e_norm_w);
+  __half2* d2 = reinterpret_cast<__half2*>(e_norm_out + (int64_t)b * H_DIM);
+  __half2 xv[10];
+  float ss = 0.f;
+#pragma unroll
+  for (int k = 0; k < 10; k++) {
+    const int i = k * 256 + tid;
+    xv[k] = s2[i];
+    const float2 v = __half22float2(xv[k]);
+    ss = fmaf(v.x, v.x, fmaf(v.y, v.y, ss));
+  }
+  const float inv = rsqrtf(bsum256(ss, sm) * (1.0f / (float)H_DIM) + eps);
+#pragma unroll
+  for (int k = 0; k < 10; k++) {
+    const int i = k * 256 + tid;
+    const float2 xf = __half22float2(xv[k]);
+    const float2 wf = __half22float2(w2[i]);
+    d2[i] = __floats2half2_rn(xf.x * inv * (1.0f + wf.x), xf.y * inv * (1.0f + wf.y));
+  }
+}
+
+// =================================================================================================
+// 15. DFly2 V2: 1x-Payload DirectPush Token + Normalized Embedding Producer (scales to B <= 32!)
+//     Grid: (B,), Block: 320 (10 warps, 2 exact uint4s = 16 halves per thread -> coalesced UVA/HBM
+//     loads, 0 register spills, 4x less NVLink payload than packed_emb CustomAllReduce!)
+// =================================================================================================
+__device__ __forceinline__ float bsum320(float v, float (&sm)[10]) {
+  v = wsum(v);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (lane == 0) sm[warp] = v;
+  __syncthreads();
+  float tot = 0.f;
+  if (warp == 0) {
+    tot = (lane < 10) ? sm[lane] : 0.f;
+#pragma unroll
+    for (int d = 8; d >= 1; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+    if (lane == 0) sm[0] = tot;
+  }
+  __syncthreads();
+  return sm[0];
+}
+
+__global__ void __launch_bounds__(320, 2)
+k_pick_pack_direct_push(
+    const float* __restrict__ pairs,         // [B, 2]
+    const __half* __restrict__ emb_w,        // [V_shard, 5120] fp16 (unused when uva_ptr_gpu != nullptr)
+    const int64_t* __restrict__ uva_ptr_gpu, // optional [1] GPU UVA pinned-host base ptr
+    const __half* __restrict__ hc_enorm_w,   // [5120] fp16
+    q27dp::Tp4DpArgs dp,
+    int emb_vstart,
+    int emb_vsize,
+    float eps) {
+  __shared__ float sm[10];
+  __shared__ int s_lid;
+  __shared__ int s_slot;
+  const int b = blockIdx.x;
+  const int tid = threadIdx.x;
+
+  if (tid == 0) {
+    s_slot = (int)(q27dp::dp_ld_epoch(dp.state) & 1ull);
+    const float val = pairs[(int64_t)b * 2];
+    const int gid = (int)lrintf(pairs[(int64_t)b * 2 + 1]);
+    const uint32_t vb = __float_as_uint(val);
+    const uint32_t tb = (uint32_t)(gid >= 0 ? gid : 0);
+    uint4 hdr;
+    __half* hp = reinterpret_cast<__half*>(&hdr);
+    hp[0] = __float2half_rn((float)(vb & 2047u));
+    hp[1] = __float2half_rn((float)((vb >> 11) & 2047u));
+    hp[2] = __float2half_rn((float)((vb >> 22) & 1023u));
+    hp[3] = __float2half_rn((float)(tb & 2047u));
+    hp[4] = __float2half_rn((float)((tb >> 11) & 2047u));
+    hp[5] = __float2half_rn(0.f);
+    hp[6] = __float2half_rn(0.f);
+    hp[7] = __float2half_rn(0.f);
+    q27dp::dp_push_u4(dp, s_slot, (size_t)b * PACK_EMB_STRIDE, hdr);
+    int lid = gid - emb_vstart;
+    if (lid < 0) lid = 0;
+    if (lid >= emb_vsize) lid = emb_vsize - 1;
+    s_lid = lid;
+  }
+  __syncthreads();
+
+  const int sl = s_slot;
+  const __half* emb_base = uva_ptr_gpu
+      ? reinterpret_cast<const __half*>((uintptr_t)(*uva_ptr_gpu))
+      : emb_w;
+  const uint4* e4 = reinterpret_cast<const uint4*>(emb_base + (int64_t)s_lid * H_DIM);
+  const uint4* w4 = reinterpret_cast<const uint4*>(hc_enorm_w);
+
+  // Single-pass 16-byte coalesced loads (2 uint4s = 16 halves per thread)
+  const uint4 ev0 = e4[tid];
+  const uint4 ev1 = e4[tid + 320];
+  float f0[8], f1[8];
+  q27dp::dp_unpack8(ev0, f0);
+  q27dp::dp_unpack8(ev1, f1);
+  float ss = 0.f;
+#pragma unroll
+  for (int e = 0; e < 8; e++) ss = fmaf(f0[e], f0[e], fmaf(f1[e], f1[e], ss));
+  const float inv = rsqrtf(bsum320(ss, sm) * (1.0f / (float)H_DIM) + eps);
+
+  float wf0[8], wf1[8];
+  q27dp::dp_unpack8(__ldg(w4 + tid), wf0);
+  q27dp::dp_unpack8(__ldg(w4 + tid + 320), wf1);
+#pragma unroll
+  for (int e = 0; e < 8; e++) {
+    f0[e] = f0[e] * inv * (1.0f + wf0[e]);
+    f1[e] = f1[e] * inv * (1.0f + wf1[e]);
+  }
+  const size_t base = (size_t)b * PACK_EMB_STRIDE + 8;
+  q27dp::dp_push_u4(dp, sl, base + (size_t)tid * 8, q27dp::dp_pack8(f0));
+  q27dp::dp_push_u4(dp, sl, base + (size_t)(tid + 320) * 8, q27dp::dp_pack8(f1));
 }
 
 }  // namespace
@@ -1011,6 +1215,8 @@ void dfly2_gemma_rmsnorm_res(torch::Tensor x, torch::Tensor res, torch::Tensor w
 void dfly2_pick_pack_with_embed(
     torch::Tensor pairs,
     torch::Tensor emb_w,
+    c10::optional<torch::Tensor> uva_ptr_gpu,
+    int64_t emb_vsize,
     torch::Tensor hc_enorm_w,
     torch::Tensor packed_out,
     int64_t emb_vstart,
@@ -1019,19 +1225,28 @@ void dfly2_pick_pack_with_embed(
     double eps) {
   const int B = (int)pairs.size(0);
   if (B <= 0) return;
+  const bool use_uva = uva_ptr_gpu.has_value() && uva_ptr_gpu->numel() > 0;
   TORCH_CHECK(pairs.is_contiguous() && pairs.dtype() == torch::kFloat && pairs.size(1) == 2);
-  TORCH_CHECK(emb_w.is_contiguous() && emb_w.dtype() == torch::kHalf && emb_w.size(1) == H_DIM);
+  TORCH_CHECK(emb_vsize > 0, "dfly2_pick_pack_with_embed: emb_vsize must be > 0");
+  if (use_uva) {
+    TORCH_CHECK(uva_ptr_gpu->is_cuda() && uva_ptr_gpu->dtype() == torch::kLong);
+  } else {
+    TORCH_CHECK(emb_w.is_contiguous() && emb_w.dtype() == torch::kHalf
+                && emb_w.size(0) >= emb_vsize && emb_w.size(1) == H_DIM);
+  }
   TORCH_CHECK(packed_out.is_contiguous() && packed_out.dtype() == torch::kHalf
               && packed_out.numel() == world * B * PACK_EMB_STRIDE);
   const at::cuda::CUDAGuard guard(pairs.device());
   dim3 grid((unsigned)world, (unsigned)B);
   k_pick_pack_with_embed<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
       pairs.data_ptr<float>(),
-      reinterpret_cast<const __half*>(emb_w.data_ptr<at::Half>()),
+      use_uva ? nullptr : reinterpret_cast<const __half*>(emb_w.data_ptr<at::Half>()),
+      use_uva ? uva_ptr_gpu->data_ptr<int64_t>() : nullptr,
       reinterpret_cast<const __half*>(hc_enorm_w.data_ptr<at::Half>()),
       reinterpret_cast<__half*>(packed_out.data_ptr<at::Half>()),
-      (int)emb_vstart, (int)emb_w.size(0), (int)rank, B, (float)eps);
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_pick_pack_with_embed failed");
+      (int)emb_vstart, (int)emb_vsize, (int)rank, B, (float)eps);
+  cudaError_t err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "dfly2_pick_pack_with_embed failed: ", cudaGetErrorString(err));
 }
 
 void dfly2_unpack_tok_and_inp_c(
@@ -1060,6 +1275,64 @@ void dfly2_unpack_tok_and_inp_c(
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_unpack_tok_and_inp_c failed");
 }
 
+void dfly2_stage_c_prep_init(
+    torch::Tensor h_bb, torch::Tensor e0, torch::Tensor h_norm_w, torch::Tensor e_norm_w,
+    torch::Tensor h_norm_all, torch::Tensor e_norm_c, torch::Tensor inp0_c,
+    int64_t K_active, double eps) {
+  const int B = (int)e0.size(0);
+  if (B <= 0 || K_active <= 0) return;
+  const at::cuda::CUDAGuard guard(h_bb.device());
+  dim3 grid((unsigned)B, (unsigned)(K_active + 2));
+  k_stage_c_prep_init<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __half*>(h_bb.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(e0.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(h_norm_w.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(e_norm_w.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(h_norm_all.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(e_norm_c.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(inp0_c.data_ptr<at::Half>()),
+      B, (int)K_active, (float)eps);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_stage_c_prep_init failed");
+}
+
+void dfly2_stage_c_norm_e(
+    torch::Tensor e_prev, torch::Tensor e_norm_w, torch::Tensor e_norm_out, double eps) {
+  const int B = (int)e_prev.size(0);
+  if (B <= 0) return;
+  const at::cuda::CUDAGuard guard(e_prev.device());
+  k_stage_c_norm_e<<<(unsigned)B, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __half*>(e_prev.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(e_norm_w.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(e_norm_out.data_ptr<at::Half>()), (float)eps);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_stage_c_norm_e failed");
+}
+
+void dfly2_pick_pack_direct_push(
+    torch::Tensor pairs,
+    torch::Tensor emb_w,
+    c10::optional<torch::Tensor> uva_ptr_gpu,
+    int64_t emb_vsize,
+    torch::Tensor hc_enorm_w,
+    int64_t emb_vstart,
+    double eps,
+    int64_t p0, int64_t p1, int64_t p2, int64_t p3, int64_t state_ptr, int64_t rank) {
+  const int B = (int)pairs.size(0);
+  if (B <= 0) return;
+  TORCH_CHECK(B <= 32, "pick_pack_direct_push requires B <= 32");
+  const bool use_uva = uva_ptr_gpu.has_value() && uva_ptr_gpu->numel() > 0;
+  TORCH_CHECK(pairs.is_contiguous() && pairs.dtype() == torch::kFloat && pairs.size(1) == 2);
+  TORCH_CHECK(emb_vsize > 0);
+  const at::cuda::CUDAGuard guard(pairs.device());
+  q27dp::Tp4DpArgs dp = {{(uint64_t)p0, (uint64_t)p1, (uint64_t)p2, (uint64_t)p3}, (uint64_t)state_ptr, (int)rank};
+  k_pick_pack_direct_push<<<(unsigned)B, 320, 0, at::cuda::getCurrentCUDAStream()>>>(
+      pairs.data_ptr<float>(),
+      use_uva ? nullptr : reinterpret_cast<const __half*>(emb_w.data_ptr<at::Half>()),
+      use_uva ? uva_ptr_gpu->data_ptr<int64_t>() : nullptr,
+      reinterpret_cast<const __half*>(hc_enorm_w.data_ptr<at::Half>()),
+      dp, (int)emb_vstart, (int)emb_vsize, (float)eps);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_pick_pack_direct_push failed");
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("extract_inputs", &dfly2_extract_inputs);
   m.def("stage_a_prep", &dfly2_stage_a_prep);
@@ -1067,11 +1340,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("stage_b_qk_prep", &dfly2_stage_b_qk_prep);
   m.def("stage_b_merge", &dfly2_stage_b_merge);
   m.def("stage_c_prep", &dfly2_stage_c_prep);
+  m.def("stage_c_prep_init", &dfly2_stage_c_prep_init);
+  m.def("stage_c_norm_e", &dfly2_stage_c_norm_e);
   m.def("stage_c_slot0_kv", &dfly2_stage_c_slot0_kv);
   m.def("stage_c_qk_silu", &dfly2_stage_c_qk_silu);
   m.def("stage_c_combine", &dfly2_stage_c_combine);
   m.def("add_slot_residual", &dfly2_add_slot_residual);
   m.def("gemma_rmsnorm_res", &dfly2_gemma_rmsnorm_res);
   m.def("pick_pack_with_embed", &dfly2_pick_pack_with_embed);
+  m.def("pick_pack_direct_push", &dfly2_pick_pack_direct_push);
   m.def("unpack_tok_and_inp_c", &dfly2_unpack_tok_and_inp_c);
 }

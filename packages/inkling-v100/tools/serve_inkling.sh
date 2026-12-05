@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# Launch thinkingmachines/Inkling-2-Mini on 4x V100-SXM2-16GB with inkling_v100 (1Cat-vLLM v1.5.4).
+# Launch thinkingmachines/Inkling-2-Mini on 4x V100-SXM2-16GB with inkling_v100 (1Cat-vLLM v1.5.5b).
 #
 # Usage:
-#   # Preferred zero-KV DFly2-KV drafter (0 B draft KV, zero draft prefill):
+#   # Zero-KV DFly2-KV V2 drafter (0 B draft KV, zero draft prefill):
 #   MODEL_DIR=/path/to/Inkling-2-Mini DFLY2_DIR=/path/to/Inkling-2-Mini-DFly2 ./serve_inkling.sh
-#   # Alternative native DSpark7 drafter:
-#   MODEL_DIR=/path/to/Inkling-2-Mini DSPARK_DIR=/path/to/dspark_draft ./serve_inkling.sh
 #
 # Optional env vars:
-#   DFLY2_DIR=<path>               Preferred zero-KV DFly2-KV drafter directory (takes precedence over DSPARK_DIR)
-#   INKLING_DFLY2_DTYPE=fp16       DFly2-KV drafter linear dtype: fp16 (default, 165 MB/GPU) or fp8 (83 MB/GPU)
+#   DFLY2_DIR=<path>               Zero-KV DFly2-KV drafter directory
+#   INKLING_DFLY2_W4=1             Enable W4-g32 DFly2-KV projections + TP4 sentinel DirectPush (default: 1)
+#   INKLING_DFLY2_SCREEN=1         Enable rotated 1-bit Hadamard Stage C draft screen (default: 1)
 #   KV_DTYPE=fp8                   Target KV cache dtype: fp8 (default, near-lossless) or float16 (exact FP16 KV)
-#   INKLING_FP8_DENSE_PATH=<path>  Offline absmax FP8 dense weights (from tools/quantize_dense_fp8.py)
-#   INKLING_FP8_TIERS=attn,lm_head Dense tiers quantized to FP8 (default: attn,lm_head)
+#   INKLING_FP8_DENSE_PATH=auto    Online per-channel FP8 QPN8 attention (`auto`, default) or offline .safetensors path
+#   INKLING_FP8_TIERS=attn         Dense tiers quantized to FP8 (`attn` default keeps target lm_head exact FP16)
 #   INKLING_SPEC_K="7@1,5@2,3@4"   Adaptive speculative verify width by concurrency
 #   INKLING_K6V4=0                 Opt-in Global TurboQuant K6V4 paged KV (336 B/tok, bs=64/96, +32.4% GPU KV; composable with ELR)
 #   INKLING_K6V4_SINKS=64          Exact-FP8 V side-pool sink tokens for K6V4 (0 disables)
@@ -34,7 +33,7 @@ set -euo pipefail
 
 MODEL_DIR="${MODEL_DIR:-${1:-}}"
 if [ -z "$MODEL_DIR" ]; then
-  echo "Usage: MODEL_DIR=/path/to/Inkling-2-Mini [DFLY2_DIR=... | DSPARK_DIR=...] $0" >&2
+  echo "Usage: MODEL_DIR=/path/to/Inkling-2-Mini [DFLY2_DIR=...] $0" >&2
   exit 1
 fi
 
@@ -43,7 +42,10 @@ export VLLM_USE_V2_MODEL_RUNNER="${VLLM_USE_V2_MODEL_RUNNER:-1}"
 export VLLM_USE_SPINLOOP_EXT="${VLLM_USE_SPINLOOP_EXT:-1}"
 export VLLM_V41_PIN_CORES="${VLLM_V41_PIN_CORES:-0,1,2,3}"
 export VLLM_V41_PIN_ENGINE="${VLLM_V41_PIN_ENGINE:-4}"
-export INKLING_FP8_TIERS="${INKLING_FP8_TIERS:-attn,lm_head}"
+export INKLING_FP8_DENSE_PATH="${INKLING_FP8_DENSE_PATH:-auto}"
+export INKLING_FP8_TIERS="${INKLING_FP8_TIERS:-attn}"
+export INKLING_DFLY2_W4="${INKLING_DFLY2_W4:-1}"
+export INKLING_DFLY2_SCREEN="${INKLING_DFLY2_SCREEN:-1}"
 export INKLING_SPEC_K="${INKLING_SPEC_K:-7@1,5@2,3@4}"
 
 ARGS=(
@@ -69,7 +71,7 @@ else
 fi
 
 VLLM_VER="$(python3 -c 'import vllm; print(vllm.__version__)' 2>/dev/null || true)"
-if [[ "$VLLM_VER" == 1.5.4* ]]; then
+if [[ "$VLLM_VER" == 1.5.4* || "$VLLM_VER" == 1.5.5* ]]; then
   ARGS+=(--no-split-mtp-phase-pure)
 fi
 
@@ -77,7 +79,7 @@ if [ "${KV_OFFLOAD_GB:-0}" != "0" ]; then
   ARGS+=(--kv-offloading-backend native --kv-offloading-size "${KV_OFFLOAD_GB}")
 fi
 
-DRAFT_DIR="${DFLY2_DIR:-${DSPARK_DIR:-}}"
+DRAFT_DIR="${DFLY2_DIR:-}"
 if [ -n "$DRAFT_DIR" ]; then
   DRAFT_SAMPLE="${DRAFT_SAMPLE_METHOD:-probabilistic}"
   ARGS+=(

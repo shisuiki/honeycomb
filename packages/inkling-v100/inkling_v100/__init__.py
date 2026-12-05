@@ -1,4 +1,4 @@
-"""Volta (sm_70) plugin for serving thinkingmachines/Inkling-2-Mini on 1Cat-vLLM v1.5.4.
+"""Volta (sm_70) plugin for serving thinkingmachines/Inkling-2-Mini on 1Cat-vLLM v1.6.0.
 
 Zero edits to 1Cat-vLLM site-packages; zero interference with Qwen3.8-27B / q27fuse.
 """
@@ -26,7 +26,6 @@ def register() -> None:
         INKLING2_ARCHITECTURE,
         INKLING2_LOOP_ARCHITECTURE,
         Inkling2DFly2Config,
-        Inkling2DSparkConfig,
         Inkling2LoopMMConfig,
         Inkling2MMConfig,
         Inkling2ModelConfig,
@@ -38,7 +37,6 @@ def register() -> None:
     _CONFIG_REGISTRY["inkling2"] = Inkling2MMConfig
     _CONFIG_REGISTRY["inkling2_model"] = Inkling2ModelConfig
     _CONFIG_REGISTRY["inkling2_loop_text"] = Inkling2ModelConfig
-    _CONFIG_REGISTRY["inkling2_dspark"] = Inkling2DSparkConfig
     _CONFIG_REGISTRY["inkling2_dfly2_kv"] = Inkling2DFly2Config
 
     # 2. Register quantization config (takes precedence over config.json's ModelOpt block).
@@ -54,10 +52,6 @@ def register() -> None:
         "inkling_v100.model:Inkling2ForConditionalGeneration",
     )
     ModelRegistry.register_model(
-        "DFlashInkling2DSparkModel",
-        "inkling_v100.dspark:Inkling2DSparkModel",
-    )
-    ModelRegistry.register_model(
         "I2MDFly2DraftModel",
         "inkling_v100.dfly2:Inkling2DFly2DraftModel",
     )
@@ -66,16 +60,15 @@ def register() -> None:
         "inkling_v100.dfly2:Inkling2DFly2DraftModel",
     )
 
-    # 4. Route `inkling2_dspark` and `inkling2_dfly2_kv` draft configs without
-    # editing 1Cat-vLLM site-packages.
-    _install_dspark_speculator_hook()
+    # 4. Route `inkling2_dfly2_kv` draft configs without editing 1Cat-vLLM site-packages.
+    _install_dfly2_speculator_hook()
     from .conv_state import install_ring_conv_hook
     from .spec_k import apply_spec_k
 
     install_ring_conv_hook()
     apply_spec_k()
     log.info(
-        "inkling_v100: registered Inkling2Loop/Inkling2/DSpark/DFly2 configs, quant, models, and speculator hook for sm_70"
+        "inkling_v100: registered Inkling2Loop/Inkling2/DFly2 configs, quant, models, and speculator hook for sm_70"
     )
 
 
@@ -100,24 +93,7 @@ def _is_inkling2_dfly2(vllm_config) -> bool:
     return ("I2MDFly2DraftModel" in archs) or ("DFlashI2MDFly2DraftModel" in archs)
 
 
-def _is_inkling2_dspark(vllm_config) -> bool:
-    spec = getattr(vllm_config, "speculative_config", None)
-    if spec is None or getattr(spec, "method", None) != "dflash":
-        return False
-    draft_cfg = getattr(spec, "draft_model_config", None)
-    hf_cfg = getattr(draft_cfg, "hf_config", None)
-    if hf_cfg is None:
-        return False
-    if getattr(hf_cfg, "model_type", None) == "inkling2_dspark":
-        return True
-    inner = getattr(hf_cfg, "model", None)
-    if getattr(inner, "model_type", None) == "inkling2_dspark":
-        return True
-    archs = getattr(hf_cfg, "architectures", None) or ()
-    return "DFlashInkling2DSparkModel" in archs
-
-
-def _install_dspark_speculator_hook() -> None:
+def _install_dfly2_speculator_hook() -> None:
     import sys
     import vllm.v1.worker.gpu.spec_decode as sd
 
@@ -130,10 +106,6 @@ def _install_dspark_speculator_hook() -> None:
             from .dfly2 import Inkling2DFly2Speculator
 
             return Inkling2DFly2Speculator(vllm_config, device)
-        if _is_inkling2_dspark(vllm_config):
-            from .speculator import Inkling2DSparkSpeculator
-
-            return Inkling2DSparkSpeculator(vllm_config, device)
         return orig_init(vllm_config, device)
 
     _wrapped_init_speculator._inkling_v100_wrapped = True  # type: ignore[attr-defined]

@@ -77,6 +77,32 @@ void launchg(const uint8_t* W, const __half* X, const __half* S, __half* Y, int 
   fn<<<N / 64 / NCOL, P::NTH, P::SMEM, st>>>(W, X, S, Y, M, N, K, 0);
 }
 
+// DirectPush FP8 linear (M <= 64, N == 5120): pushes 16-byte uint4s straight into TP4 sentinel mailbox!
+template <int RB, int CB, int WK, int NCOL, int NROW, int MB>
+__global__ void __launch_bounds__(KP8<RB, CB, WK, NCOL, NROW, 4, 1>::NTH, MB)
+k_fp8_dp(const uint8_t* __restrict__ W, const __half* __restrict__ X, const __half* __restrict__ S,
+         int M, int N, int K, int zero, q27dp::Tp4DpArgs dp) {
+  extern __shared__ __align__(16) uint8_t sm[];
+  fp8_tile<RB, CB, WK, NCOL, NROW, 4, 1, 0, 0, 1>(W, X, S, nullptr, M, N, K, zero, blockIdx.x, sm, nullptr, 0x7FFFFFFF, dp);
+}
+template <int RB, int CB, int WK, int NCOL, int NROW, int MB>
+void launch_dp(const uint8_t* W, const __half* X, const __half* S, int M, int N, int K,
+               const q27dp::Tp4DpArgs& dp, cudaStream_t st) {
+  using P = KP8<RB, CB, WK, NCOL, NROW, 4, 1>;
+  auto fn = k_fp8_dp<RB, CB, WK, NCOL, NROW, MB>;
+  static bool init = false;
+  if (!init) {
+    TORCH_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, P::SMEM) == cudaSuccess);
+    TORCH_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100) == cudaSuccess);
+    int occ = 0;
+    TORCH_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fn, P::NTH, P::SMEM) == cudaSuccess);
+    const int pct = std::min(100, (int)((100LL * std::max(occ, 1) * P::SMEM + 98303) / 98304));
+    TORCH_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, pct) == cudaSuccess);
+    init = true;
+  }
+  fn<<<N / (32 * CB) / NCOL, P::NTH, P::SMEM, st>>>(W, X, S, M, N, K, 0, dp);
+}
+
 using LaunchFn = void (*)(const uint8_t*, const __half*, const __half*, __half*, int, int, int, cudaStream_t);
 struct Cfg { int r8; const char* name; LaunchFn fn; int cols; };
 // candidate configurations (bench_fp8.py picks one per shape and row bucket): <RB, CB, WK, NCOL, NROW, MB>
@@ -156,8 +182,39 @@ std::vector<std::string> fp8_gated_configs() {
   return v;
 }
 
+// DirectPush FP8 linear (M = 1..64, N == 5120): pushes directly to TP4 sentinel mailbox
+void fp8_linear_dp(torch::Tensor x, torch::Tensor codes, torch::Tensor scales,
+                   int64_t p0, int64_t p1, int64_t p2, int64_t p3, int64_t state_ptr, int64_t rank) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kHalf && x.dim() == 2 && x.is_contiguous());
+  TORCH_CHECK(codes.is_cuda() && codes.dtype() == torch::kUInt8 && codes.is_contiguous());
+  TORCH_CHECK(scales.is_cuda() && scales.dtype() == torch::kHalf && scales.is_contiguous());
+  const int M = (int)x.size(0), K = (int)x.size(1), N = (int)scales.numel();
+  TORCH_CHECK(M >= 1 && M <= 64 && N == q27dp::DP_H && codes.numel() == (int64_t)N * K && K % 32 == 0);
+  const at::cuda::CUDAGuard g(x.device());
+  cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  q27dp::Tp4DpArgs dp = {{(uint64_t)p0, (uint64_t)p1, (uint64_t)p2, (uint64_t)p3}, (uint64_t)state_ptr, (int)rank};
+  const uint8_t* W = codes.data_ptr<uint8_t>();
+  const __half* X = reinterpret_cast<const __half*>(x.data_ptr<at::Half>());
+  const __half* S = reinterpret_cast<const __half*>(scales.data_ptr<at::Half>());
+  if (M <= 8) {
+    if (K <= 1536) launch_dp<1, 1, 4, 1, 1, 4>(W, X, S, M, N, K, dp, st);
+    else launch_dp<1, 1, 8, 1, 1, 2>(W, X, S, M, N, K, dp, st);
+  } else if (M <= 16) {
+    if (K == 1536) launch_dp<2, 1, 4, 2, 1, 2>(W, X, S, M, N, K, dp, st);
+    else launch_dp<2, 1, 8, 2, 1, 1>(W, X, S, M, N, K, dp, st);
+  } else if (M <= 32) {
+    launch_dp<4, 1, 4, 2, 1, 2>(W, X, S, M, N, K, dp, st);
+  } else if (M <= 48) {
+    launch_dp<6, 1, 4, 2, 1, 1>(W, X, S, M, N, K, dp, st);
+  } else {
+    launch_dp<4, 1, 3, 2, 2, 1>(W, X, S, M, N, K, dp, st);
+  }
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fp8_linear", &fp8_linear, "FP8 W8A16 linear on 1Cat's QPN8 layout, up to 64 rows in one pass");
+  m.def("fp8_linear_dp", &fp8_linear_dp, "FP8 W8A16 linear with TP4 sentinel DirectPush epilogue (M=1..64, N=5120)");
   m.def("fp8_gated", &fp8_gated, "smallrows: FP8 gate_up with SiLU-and-mul on 1Cat's QPN8 layout");
   m.def("fp8_gated_configs", &fp8_gated_configs, "smallrows: gated configurations");
   m.def("fp8_configs", &fp8_configs, "kernel configurations: 'rows:columns per CTA:name'");

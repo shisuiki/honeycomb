@@ -1,6 +1,8 @@
 # Volta (`sm_70`) V100 Hardware Tuning, Power Balancing & ECC-Off Health Ops
 
-Practical host-level utilities under [`tools/v100-ops/`](../tools/v100-ops/) for multi-GPU Tesla V100-SXM2 / PCIe nodes running long-lived vLLM inference (especially with HBM2 clock unlocking via [`FBR-RAM-Downloader`](https://github.com/FBR-ROM/FBR-RAM-Downloader) and ECC disabled).
+Practical host-level utilities under [`tools/v100-ops/`](../tools/v100-ops/) providing Honeycomb's **recommended default serving profile** for multi-GPU Tesla V100-SXM2 / PCIe nodes: `1053 MHz` HBM2 clock unlock via [`FBR-RAM-Downloader`](https://github.com/FBR-ROM/FBR-RAM-Downloader), ECC disabled, TP-matched power limits, warm-VRAM idle SM governance, and two-tier automated canary + full-VRAM scrubbing.
+
+LLM inference workloads are memory-bandwidth-bound and tolerant of ECC-off operation when paired with automated golden-prompt canaries, periodic ECC host-RAM prefix-cache demotion, and multi-day full-VRAM scrubs. All Honeycomb `1Cat-vLLM v1.5.5b` reference benchmarks run on this `1053 MHz` profile.
 
 ---
 

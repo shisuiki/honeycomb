@@ -1,21 +1,10 @@
-"""q27fuse.tail - the MTP engine step outside the verify layers (track "tail"; measurements in notes/tail.md).
+"""q27fuse.tail - engine step fusions outside the verify layers (track "tail").
 
 Q27_TAIL = comma list of the pieces to install ("all" = every piece, the default; "0" or "" = none). No piece touches
-the target's arithmetic, so target outputs are unchanged; drafts are unchanged too.
+the target's arithmetic, so target outputs are unchanged.
 Q27_TAIL_CTL=<file>: a watcher thread reads "tail <comma list | none | all>" from it (polled 4x per second) and the
-pieces outside the list stop acting at the next call (everything but "alias", which is fixed at graph capture), so a
-piece's effect can be measured on one server with alternating windows.
+pieces outside the list stop acting at the next call, so a piece's effect can be measured on one server with alternating windows.
 
-  alias    the verify graph writes its hidden states straight into the drafter's input buffer: the CUDA-graph
-           manager's persistent output buffer is the speculator's `hidden_states` buffer, so EagleSpeculator.propose
-           finds the same pointer and skips its copy (one D2D memcpy of rows x 10 KB per step). Nothing reads the
-           verify output after propose has started (the LM-head gather runs before it), and the next verify graph
-           rewrites the rows. PIECEWISE / eager verify steps keep their copy.
-  noseed   propose copies the sampler's temperature and seed vectors (max_num_seqs each, the temperature from host
-           memory) into the drafter every step; only the probabilistic draft sampler reads them (draft_logits is not
-           None). With greedy drafting the copies are skipped (two memcpys per step).
-  nodec    steps whose draft length is 1 (Q27_SPEC_K, e.g. C >= 16 of the product mapping) run no decode pass, so
-           prepare_eagle_decode (the decode-pass inputs) is skipped there (one eager kernel per step).
   argmax   target LM head top-1 (LogitsProcessor.get_top_tokens on the FP8 TurboMind head): the per-row (max, index)
            pair torch's logits.max(dim=-1) gives, offset by the shard start and stacked as fp32, comes from one kernel
            (csrc/tail_ops.cu row_argmax_pair) instead of reduce + add + 2 casts + stack; same values, same tie rule
@@ -23,8 +12,8 @@ piece's effect can be measured on one server with alternating windows.
   regtop1  (with argmax) the pair is written straight into this rank's registered custom-all-reduce staging buffer and
            1Cat's cross-device top-1 op runs in its registered-input mode, so the op's own copy of the pair into that
            buffer (one memcpy per step) goes away. Same kernel, same data. Falls back to the copy mode on any error.
-  gverify  greedy MTP verify (sm70_greedy_verify branch of maybe_sample_greedy) + get_num_sampled_and_rejected in one
-           kernel (tail_ops.cu greedy_verify_fused) instead of gather + fill + cast + _greedy_verify_kernel +
+  gverify  greedy speculative verify (sm70_greedy_verify branch of maybe_sample_greedy) + get_num_sampled_and_rejected
+           in one kernel (tail_ops.cu greedy_verify_fused) instead of gather + fill + cast + _greedy_verify_kernel +
            _get_num_sampled_and_rejected_kernel; the kernel runs where get_num_sampled_and_rejected is called (the next
            GPU op of GPUModelRunner.sample), with the same arguments.
   uvadev   vLLM keeps prefill_len / prompt_len (request states), num_blocks (block tables) and the M-RoPE delta in
@@ -41,10 +30,6 @@ piece's effect can be measured on one server with alternating windows.
            them on the device), for query_start_loc (copied into the runner's persistent buffer) the buffer still
            holds the values. Dummy batches (InputBatch.make_dummy, which writes that buffer on the device) clear the
            cache.
-  dupg     draft pass 1 (EagleSpeculator.prefill, captured in the drafter's first-pass graph) gathered the last
-           accepted rows twice from the same MTP output (last_hidden_states and hidden_states are one tensor for this
-           MTP): once for the draft head, once into the decode-pass input buffer. Here one index_select writes them into
-           the input buffer and the head reads them there (one gather kernel fewer per step). Fixed at graph capture.
   accept   MambaHybridModelState.postprocess_state after a sampled step: _scatter_num_accepted_kernel, the replay
            record (cast + index_select + index_copy), the snapshot copy and the align postprocess become one kernel
            (tail_mamba.run_accept; identical writes; needs align mode with an initialised context, else 1Cat's path).
@@ -66,8 +51,7 @@ import time
 
 log = logging.getLogger("q27fuse")
 
-PIECES = ("alias", "noseed", "nodec", "argmax", "regtop1", "gverify", "uvadev", "mamba", "accept", "rows", "h2dc", "dupg",
-          "gdnmeta")
+PIECES = ("argmax", "regtop1", "gverify", "uvadev", "mamba", "accept", "rows", "h2dc", "gdnmeta")
 
 
 def pieces():
@@ -84,7 +68,6 @@ def pieces():
 
 INSTALLED = set()
 ACTIVE = set()        # pieces acting now (Q27_TAIL_CTL can narrow it at run time)
-_spec = None          # the speculator whose propose() is running (for the module-level prepare_eagle_decode hook)
 _EXT = None
 _WS = {}              # device -> (partial uint64 [128 * SPLITS], counter int32 [128])
 SPLITS = 8
@@ -131,7 +114,7 @@ def _watcher(path):
             continue
         if len(w) >= 2 and w[0] == "tail":
             new = set() if w[1] == "none" else set(INSTALLED) if w[1] == "all" else set(w[1].split(","))
-            ACTIVE = (new & INSTALLED) | ({"alias", "dupg"} & INSTALLED)
+            ACTIVE = new & INSTALLED
             log.warning("q27fuse tail: active pieces now %s", ",".join(sorted(ACTIVE)) or "none")
 
 
@@ -143,29 +126,9 @@ def apply():
     INSTALLED = set(on)
     ACTIVE = set(on)
     from vllm.v1.worker.gpu import model_runner as MR
-    from vllm.v1.worker.gpu.spec_decode.eagle import speculator as S
     R = MR.GPUModelRunner
-    E = S.EagleSpeculator
-    if getattr(E, "_q27_tail", False):
+    if getattr(R, "_q27_tail", False):
         return
-
-    if "alias" in on:
-        orig_capture = R.capture_model
-
-        def capture_model(self, *a, **k):
-            import torch
-            m = getattr(self, "cudagraph_manager", None)
-            sp = getattr(self, "speculator", None)
-            hs = getattr(sp, "hidden_states", None)
-            if (m is not None and isinstance(hs, torch.Tensor) and getattr(m, "hidden_states", 1) is None
-                    and type(m).__name__ == "ModelCudaGraphManager"
-                    and not getattr(m, "use_aux_hidden_state_outputs", False)):
-                m.hidden_states = hs          # [max_num_tokens, hidden] fp16, allocated by the speculator
-                log.warning("q27fuse tail: verify graphs write their hidden states into the drafter's buffer "
-                            "(%s, %s)", tuple(hs.shape), hs.dtype)
-            return orig_capture(self, *a, **k)
-
-        R.capture_model = capture_model
 
     if "uvadev" in on or os.environ.get("Q27_TAIL_CTL"):
         orig_exec = R.execute_model
@@ -184,35 +147,6 @@ def apply():
 
         R.execute_model = execute_model
 
-    orig_propose = E.propose
-    import inspect
-    sig = inspect.signature(orig_propose)
-
-    def propose(self, *a, **k):
-        global _spec
-        if "noseed" in ACTIVE and self.draft_logits is None:
-            b = sig.bind_partial(self, *a, **k)
-            b.arguments["temperature"] = self.temperature       # copy_ onto itself is a no-op (no memcpy)
-            b.arguments["seeds"] = self.seeds
-            a, k = b.args[1:], b.kwargs
-        _spec = self
-        try:
-            return orig_propose(self, *a, **k)
-        finally:
-            _spec = None
-
-    E.propose = propose
-
-    if "nodec" in on:
-        orig_ped = S.prepare_eagle_decode
-
-        def prepare_eagle_decode(*a, **k):
-            sp = _spec
-            if "nodec" in ACTIVE and sp is not None and getattr(sp, "_q27_k", None) == 1:
-                return None                   # no decode pass follows (spec_k: k = 1)
-            return orig_ped(*a, **k)
-
-        S.prepare_eagle_decode = prepare_eagle_decode
     if "argmax" in on:
         _apply_argmax()
     if "gverify" in on:
@@ -223,13 +157,11 @@ def apply():
         _apply_rows()
     if "accept" in on:
         _apply_accept()
-    if "dupg" in on:
-        _apply_dupg()
     if "h2dc" in on:
         _apply_h2dc()
     if "gdnmeta" in on:
         _apply_gdnmeta()
-    E._q27_tail = True
+    R._q27_tail = True
     log.warning("q27fuse tail: %s", ", ".join(sorted(on)))
 
 
@@ -486,23 +418,39 @@ def _apply_rows():
         num_spec, num_plain = spec_rows.size, plain_rows.size
         last = getattr(self, "_q27_last_rows", None)
         if last is None or not (np.array_equal(last[0], spec_rows) and np.array_equal(last[1], plain_rows)):
-            rows_np = self._rows_host.numpy()
+            if hasattr(self, "_rows_host_ring"):
+                rows_host = self._rows_host_ring[self._rows_ring_idx]
+                self._rows_ring_idx = (self._rows_ring_idx + 1) & (len(self._rows_host_ring) - 1)
+            else:
+                rows_host = self._rows_host
+            rows_np = rows_host.numpy()
             rows_np[:num_spec] = spec_rows
             rows_np[self.max_rows: self.max_rows + num_plain] = plain_rows
-            self._rows.copy_(self._rows_host, non_blocking=True)
+            self._rows.copy_(rows_host, non_blocking=True)
             self._q27_last_rows = (spec_rows.copy(), plain_rows.copy())
         block = triton.next_power_of_2(max(self.max_rows, 16))
         if has_dec_param:
             has_decode_ckpt = decode_ckpt_slots is not None and mamba_block_size >= 128
-            SR._prepare_replay_rows_kernel[(2,)](
-                self._rows, idx_mapping, query_start_loc, num_computed_tokens, self.accepted, self.verified, self.side,
-                self.spec_replay, self.spec_map, self.spec_ckpt_token, self.spec_ckpt_slot, self.plain_replay,
-                self.plain_map, block_table_ptrs, block_table_stride,
-                decode_ckpt_slots if has_decode_ckpt else self.spec_ckpt_slot,
-                num_spec, num_plain,
-                MAX_ROWS=self.max_rows, NUM_GROUPS=block_table_ptrs.numel(), MAMBA_BLOCK_SIZE=mamba_block_size,
-                BLOCK=block, HAS_DECODE_CKPT=has_decode_ckpt,
-                DECODE_CKPT_MAX_REQS=(decode_ckpt_slots.shape[1] if decode_ckpt_slots is not None else 0))
+            if hasattr(self, "plain_ckpt_slot"):
+                SR._prepare_replay_rows_kernel[(2,)](
+                    self._rows, idx_mapping, query_start_loc, num_computed_tokens, self.accepted, self.verified,
+                    self.side, self.spec_replay, self.spec_map, self.spec_ckpt_token, self.spec_ckpt_slot,
+                    self.plain_replay, self.plain_map, self.plain_ckpt_slot, block_table_ptrs, block_table_stride,
+                    decode_ckpt_slots if has_decode_ckpt else self.spec_ckpt_slot,
+                    num_spec, num_plain,
+                    MAX_ROWS=self.max_rows, NUM_GROUPS=block_table_ptrs.numel(), MAMBA_BLOCK_SIZE=mamba_block_size,
+                    BLOCK=block, HAS_DECODE_CKPT=has_decode_ckpt,
+                    DECODE_CKPT_MAX_REQS=(decode_ckpt_slots.shape[1] if decode_ckpt_slots is not None else 0))
+            else:
+                SR._prepare_replay_rows_kernel[(2,)](
+                    self._rows, idx_mapping, query_start_loc, num_computed_tokens, self.accepted, self.verified,
+                    self.side, self.spec_replay, self.spec_map, self.spec_ckpt_token, self.spec_ckpt_slot,
+                    self.plain_replay, self.plain_map, block_table_ptrs, block_table_stride,
+                    decode_ckpt_slots if has_decode_ckpt else self.spec_ckpt_slot,
+                    num_spec, num_plain,
+                    MAX_ROWS=self.max_rows, NUM_GROUPS=block_table_ptrs.numel(), MAMBA_BLOCK_SIZE=mamba_block_size,
+                    BLOCK=block, HAS_DECODE_CKPT=has_decode_ckpt,
+                    DECODE_CKPT_MAX_REQS=(decode_ckpt_slots.shape[1] if decode_ckpt_slots is not None else 0))
         else:
             SR._prepare_replay_rows_kernel[(2,)](
                 self._rows, idx_mapping, query_start_loc, num_computed_tokens, self.accepted, self.verified, self.side,
@@ -512,49 +460,6 @@ def _apply_rows():
                 BLOCK=block)
 
     C.prepare = prepare
-
-
-# ---------------------------------------------------------------------------------------------------------- dupg
-def _apply_dupg():
-    import torch
-    from vllm.v1.worker.gpu.spec_decode.eagle import speculator as S
-    E = S.EagleSpeculator
-    orig = E.prefill
-
-    def prefill(self, num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp,
-                cudagraph_runtime_mode=S.CUDAGraphMode.NONE, mm_inputs=None):
-        """EagleSpeculator.prefill (1Cat) with the two gathers of the last accepted rows done once when the model
-        returns one tensor for both"""
-        last_token_indices = self.last_token_indices[:num_reqs]
-        pos = self.input_buffers.positions[last_token_indices]
-        idx_mapping = self.idx_mapping[:num_reqs]
-        last_hidden_states, hidden_states = self.run_model(
-            num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp=num_tokens_across_dp,
-            cudagraph_runtime_mode=cudagraph_runtime_mode, mm_inputs=mm_inputs)
-        if (last_hidden_states is hidden_states and self.hidden_states.dtype == hidden_states.dtype
-                and hidden_states.untyped_storage().data_ptr() != self.hidden_states.untyped_storage().data_ptr()):
-            dst = self.hidden_states[:num_reqs]
-            torch.index_select(hidden_states, 0, last_token_indices, out=dst)
-            sample_hidden_states = dst
-            same = True
-        else:
-            sample_hidden_states = last_hidden_states[last_token_indices]
-            same = False
-        self.draft_tokens[:num_reqs, 0] = self._sample_draft(
-            sample_hidden_states, idx_mapping, pos, self.current_draft_step, self.draft_logits)
-        if not same:
-            self.hidden_states[:num_reqs] = hidden_states[last_token_indices]
-        self.input_buffers.positions[:num_reqs] = pos
-        if self.draft_step_listener is not None:
-            self.draft_step_listener(self.draft_tokens, self.current_draft_step)
-
-    import inspect
-    src = inspect.getsource(orig)
-    if "sample_hidden_states = last_hidden_states[last_token_indices]" not in src or \
-            "self.hidden_states[:num_reqs] = hidden_states[last_token_indices]" not in src:
-        log.warning("q27fuse tail: EagleSpeculator.prefill differs from the version dupg was written for; not applied")
-        return
-    E.prefill = prefill
 
 
 # ---------------------------------------------------------------------------------------------------------- h2dc

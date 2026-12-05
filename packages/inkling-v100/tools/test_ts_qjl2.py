@@ -11,6 +11,8 @@ from inkling_v100.ops.attn_rel_ts_qjl2_cuda import (
     SUB_BYTES,
     layer_seeds,
     load_attn_rel_ts_qjl2_ext,
+    rel_ts_qjl2_prefill_wmma_cuda,
+    ts_qjl2_hot_mb_cfg,
 )
 
 HD = 128
@@ -26,19 +28,11 @@ C_V2_BND = 0.9786766
 C_V2_LO = 0.4523566
 C_V2_HI = 1.5049965
 
-C_LUT6_POS = [
-    0.0299725, 0.0901607, 0.1509166, 0.2123216, 0.2743755, 0.3372397, 0.4010772, 0.4658879,
-    0.5318324, 0.5990744, 0.6676137, 0.7376099, 0.8093866, 0.8831084, 0.9589336, 1.0371852,
-    1.1181861, 1.2022588, 1.2897254, 1.3810627, 1.4769140, 1.5779209, 1.6850275, 1.7995117,
-    1.9229428, 2.0575116, 2.2064455, 2.3746119, 2.5699029, 2.8068285, 3.1164274, 3.5927253,
-]
-C_BND6_POS = [
-    0.0600666, 0.1205387, 0.1816191, 0.2433485, 0.3058076, 0.3691584, 0.4334825, 0.4988602,
-    0.5654534, 0.6333441, 0.7026117, 0.7734982, 0.8462475, 0.9210210, 0.9980594, 1.0776857,
-    1.1602225, 1.2459922, 1.3353941, 1.4289885, 1.5274174, 1.6314741, 1.7422695, 1.8612272,
-    1.9902272, 2.1319785, 2.2905288, 2.4722574, 2.6883657, 2.9616280, 3.3545763,
-]
-C_LUT4_POS = [0.1265683, 0.3829876, 0.6489254, 0.9312544, 1.2408714, 1.5970197, 2.0388503, 2.6826563]
+# Exact FP6 E2M3 constants & FP16x2 0x3C40 odd deg-5 polynomial V4 values
+E2M3_SC = 0.25744337
+INV_E2M3_SC = 3.8843496
+E2M3_DEQ_SCALE = 8435.9043
+V4_POLY_POS = [0.128662109375, 0.387451171875, 0.6513671875, 0.9296875, 1.23828125, 1.603515625, 2.06640625, 2.685546875]
 C_BND4_POS = [0.2547779, 0.5159565, 0.7900899, 1.0860629, 1.4189456, 1.8179350, 2.3607533]
 
 
@@ -64,12 +58,24 @@ def rademacher128_vec(seed: int, h: int, dev: torch.device) -> torch.Tensor:
     return torch.tensor(signs, dtype=torch.float32, device=dev)
 
 
+def quant_deq_k6_e2m3_ref(z: torch.Tensor) -> torch.Tensor:
+    sgn = torch.where(z < 0, -1.0, 1.0)
+    a = (z.abs() * INV_E2M3_SC).clamp(max=15.0)
+    sub_c = torch.round(a * 4.0).to(torch.int32)
+    u = a.contiguous().view(torch.int32)
+    rounded = u + 0x0007FFFF + ((u >> 20) & 1)
+    e = ((rounded >> 23) & 0xFF) - 127
+    m = (rounded >> 20) & 7
+    norm_c = ((e << 3) | m).clamp(max=31)
+    code = torch.where(a < 2.0, sub_c, norm_c).clamp(0, 31)
+    pos_h16 = (code.to(torch.int16) << 7).view(torch.float16).float()
+    return sgn * pos_h16 * E2M3_DEQ_SCALE
+
+
 def quant_refs(k_f16: torch.Tensor, v_f16: torch.Tensor, H128: torch.Tensor, sk: int, sq: int, sv: int):
     dev = k_f16.device
     T = k_f16.shape[0]
-    lut6 = torch.tensor(C_LUT6_POS, dtype=torch.float32, device=dev)
-    bnd6 = torch.tensor(C_BND6_POS, dtype=torch.float32, device=dev)
-    lut4 = torch.tensor(C_LUT4_POS, dtype=torch.float32, device=dev)
+    lut4 = torch.tensor(V4_POLY_POS, dtype=torch.float32, device=dev)
     bnd4 = torch.tensor(C_BND4_POS, dtype=torch.float32, device=dev)
 
     k6 = torch.empty((T, HKV, HD), dtype=torch.float32, device=dev)
@@ -87,7 +93,7 @@ def quant_refs(k_f16: torch.Tensor, v_f16: torch.Tensor, H128: torch.Tensor, sk:
         inv_k = torch.where(k_rms > 1e-12, 1.0 / k_rms.clamp(min=1e-12), torch.zeros_like(k_rms))
         yk = (xk * s_k[None, :]) @ H128
         zk = yk * inv_k
-        k6_rot = torch.where(zk < 0, -lut6[torch.bucketize(zk.abs(), bnd6, right=True)], lut6[torch.bucketize(zk.abs(), bnd6, right=True)]) * k_rms
+        k6_rot = quant_deq_k6_e2m3_ref(zk) * k_rms
         k6[:, h] = (k6_rot @ H128) * s_k[None, :]
 
         z1 = torch.where(yk < 0, -1.0, 1.0)
@@ -157,7 +163,7 @@ def run_all_tests() -> None:
         hot_owner = torch.full((n_tot,), -1, dtype=torch.int32, device=dev)
         hot_sig = torch.zeros((n_tot,), dtype=torch.int64, device=dev)
         hot_ref = torch.zeros((n_tot,), dtype=torch.int32, device=dev)
-        hot_cursors = torch.zeros((4,), dtype=torch.int32, device=dev)
+        hot_cursors = torch.zeros((8,), dtype=torch.int32, device=dev)
         hot_stats = torch.zeros((2,), dtype=torch.int64, device=dev)
 
         perm = torch.randperm(num_blocks, dtype=torch.int32, device=dev)
@@ -191,20 +197,32 @@ def run_all_tests() -> None:
         k6_ref, kq_ref, v4_ref, v2_ref = quant_refs(k_in, v_in, H128, sk, sq, sv)
         off_b = [0, seqlens[0]]
 
-        # 1. WMMA Prefill test (full K6V4 from hot_k6v4 + mapped host_k6v4!)
+        # 1. WMMA Prefill test (O(L)-staged HBM2 K6V4 via Python wrapper & 21-arg C++ fallback!)
         q_pf = (0.4 * torch.randn(total_tok, HQ, HD, dtype=torch.float16, device=dev)).contiguous()
         r_pf = (0.3 * torch.randn(total_tok, HQ, D_REL, dtype=torch.float16, device=dev)).contiguous()
         rel_proj = (0.2 * torch.randn(D_REL, E_REL, dtype=torch.float16, device=dev)).contiguous()
         gate_pf = (0.5 * torch.randn(total_tok, HQ * HD, dtype=torch.float16, device=dev)).contiguous()
         sinks_pf = (0.5 * torch.randn(total_tok, HQ, dtype=torch.float16, device=dev)).contiguous()
         out_pf = torch.empty((total_tok, HQ, HD), dtype=torch.float16, device=dev)
+        out_pf_py = torch.empty((total_tok, HQ, HD), dtype=torch.float16, device=dev)
         cu_pf = torch.tensor([0, seqlens[0], total_tok], dtype=torch.int32, device=dev)
         sl_t = torch.tensor(seqlens, dtype=torch.int32, device=dev)
+        pool_tup = (
+            host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+            hot_ref, hot_cursors, hot_stats, n_sink, n_rec, n_cold,
+        )
 
         ext.attn_rel_ts_qjl2_pf_wmma_forward(
-            q_pf, r_pf, rel_proj, kc, vc, host_k6v4, hot_k6v4, hot_map, hot_sig,
+            q_pf, r_pf, rel_proj, kc, vc, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
             gate_pf, sinks_pf, out_pf, bt, sl_t, cu_pf, max(seqlens), total_tok, scale, sk, sv,
         )
+        rel_ts_qjl2_prefill_wmma_cuda(
+            q_pf, r_pf, rel_proj, kc, vc, gate_pf, sinks_pf, out_pf_py,
+            block_table=bt, cache_seqlens=sl_t, cu_seqlens_q=cu_pf,
+            max_query_len=max(seqlens), num_actual_tokens=total_tok,
+            softmax_scale=scale, pool=pool_tup, seed_k=sk, seed_v=sv,
+        )
+        assert torch.equal(out_pf, out_pf_py), f"WMMA prefill C++ fallback vs Python staged mismatch (page={page})"
         pf_err = 0.0
         for b, sl in enumerate(seqlens):
             s0 = off_b[b]
@@ -331,6 +349,16 @@ def run_all_tests() -> None:
                                 dfly_err = max(dfly_err, (od[b * Q + qi, head].float() - o).abs().max().item())
                                 dfly_err = max(dfly_err, abs(lse_d[b * Q + qi, head].item() - lse.item()))
         assert dfly_err < 2e-3, f"DFly2 err={dfly_err} (page={page})"
+
+        # Re-check staged WMMA prefill with mixed hot-cache hits + host misses (after decode warmed hot_k6v4!)
+        out_pf_warm = torch.empty_like(out_pf)
+        rel_ts_qjl2_prefill_wmma_cuda(
+            q_pf, r_pf, rel_proj, kc, vc, gate_pf, sinks_pf, out_pf_warm,
+            block_table=bt, cache_seqlens=sl_t, cu_seqlens_q=cu_pf,
+            max_query_len=max(seqlens), num_actual_tokens=total_tok,
+            softmax_scale=scale, pool=pool_tup, seed_k=sk, seed_v=sv,
+        )
+        assert torch.equal(out_pf, out_pf_warm), f"Mixed hot+host staged WMMA prefill mismatch (page={page})"
         print(f"  PASS Inkling TS-QJL2(K6V4) page={page:3d}: pf_wmma={pf_err:.4f}, dec={dec_err:.4f}, dfly2={dfly_err:.4f}")
 
     # 4. Repeat-step 100% GPU Hot-Cache Hit Rate + FULL CUDA Graph bitwise identical!
@@ -378,6 +406,82 @@ def run_all_tests() -> None:
     assert torch.equal(oe, og), "CUDA graph replay mismatch!"
     print("  PASS Inkling TS-QJL2 FULL CUDA Graph capture & replay bitwise identical!")
 
+    # 4B. Stress test deadlock-free 8-warp batched parallel PCIe miss fetch (B=4 sharing prefix blocks, >16 misses/CTA)
+    import os as _os
+    if "INKLING_TS_HOT_MB" not in _os.environ:
+        assert ts_qjl2_hot_mb_cfg() == 384.0, f"Expected default 384 MiB, got {ts_qjl2_hot_mb_cfg()}"
+    B_s, page_s = 4, 64
+    shared_blks, uniq_blks = 4, 5  # 256 shared prefix tokens + 320 unique tokens = 576 tok/req (36 sub-pages)
+    sl_s = (shared_blks + uniq_blks) * page_s
+    n_blks_s = shared_blks + B_s * uniq_blks
+    t_sub_h_s = n_blks_s * (page_s // PT) * HKV
+    kv_s = torch.zeros((n_blks_s, 2, page_s, HKV, HALF_B), dtype=torch.uint8, device=dev)
+    kc_s, vc_s = kv_s[:, 0], kv_s[:, 1]
+    hk_s = ext.alloc_mapped_pinned_u8(t_sub_h_s * SUB_BYTES, 0)
+    n_h_s = 2048
+    gk_s = torch.empty((n_h_s, SUB_BYTES), dtype=torch.uint8, device=dev)
+    hm_s = torch.full((t_sub_h_s,), -1, dtype=torch.int32, device=dev)
+    ho_s = torch.full((n_h_s,), -1, dtype=torch.int32, device=dev)
+    hs_s = torch.zeros((n_h_s,), dtype=torch.int64, device=dev)
+    hr_s = torch.zeros((n_h_s,), dtype=torch.int32, device=dev)
+    hc_s = torch.zeros((8,), dtype=torch.int32, device=dev)
+    hst_s = torch.zeros((2,), dtype=torch.int64, device=dev)
+
+    k_all_s = (0.45 * torch.randn(n_blks_s * page_s, HKV, HD, dtype=torch.float16, device=dev)).contiguous()
+    v_all_s = (0.45 * torch.randn(n_blks_s * page_s, HKV, HD, dtype=torch.float16, device=dev)).contiguous()
+    slots_s = torch.arange(n_blks_s * page_s, dtype=torch.int64, device=dev)
+    pos_s = slots_s.clone()
+    tsl_s = torch.full((n_blks_s * page_s,), sl_s, dtype=torch.int32, device=dev)
+    ext.ts_qjl2_scatter_write(
+        k_all_s, v_all_s, kc_s, vc_s, slots_s, pos_s, tsl_s,
+        hk_s, gk_s, hm_s, ho_s, hs_s, hr_s, hc_s,
+        64, 128, 256, 512, sk, sq, sv,
+    )
+    bt_s = torch.empty((B_s, shared_blks + uniq_blks), dtype=torch.int32, device=dev)
+    for bi in range(B_s):
+        bt_s[bi, :shared_blks] = torch.arange(shared_blks, dtype=torch.int32, device=dev)
+        u0 = shared_blks + bi * uniq_blks
+        bt_s[bi, shared_blks:] = torch.arange(u0, u0 + uniq_blks, dtype=torch.int32, device=dev)
+
+    q_s = (0.4 * torch.randn(B_s, HQ, HD, dtype=torch.float16, device=dev)).contiguous()
+    rel_ds = (0.3 * torch.randn(B_s, HQ, E_REL, dtype=torch.float16, device=dev)).contiguous()
+    cu_s = list(range(B_s + 1))
+    rel_sh_s = build_sheared_rel(rel_ds, cu_s, [sl_s] * B_s)
+    g_s = (0.5 * torch.randn(B_s, HQ * HD, dtype=torch.float16, device=dev)).contiguous()
+    s_s = (0.5 * torch.randn(B_s, HQ, dtype=torch.float16, device=dev)).contiguous()
+    o_cold = torch.empty_like(q_s)
+    o_warm = torch.empty_like(q_s)
+    op_s = torch.empty((B_s * HQ * 4, HD), dtype=torch.float32, device=dev)
+    mlp_s = torch.empty((B_s * HQ * 4, 2), dtype=torch.float32, device=dev)
+    psc_s = torch.empty((B_s * HKV, 128), dtype=torch.float32, device=dev)
+    psl_s = torch.empty((B_s * HKV, 128), dtype=torch.int32, device=dev)
+    pmp_s = torch.empty((B_s * HKV, 128), dtype=torch.int32, device=dev)
+    sl_ts = torch.full((B_s,), sl_s, dtype=torch.int32, device=dev)
+    cu_ts = torch.tensor(cu_s, dtype=torch.int32, device=dev)
+
+    # Step 1: 100% cold batched parallel PCIe miss fetch with shared prefix contention across B=4 CTAs!
+    ext.attn_rel_ts_qjl2_dec_forward(
+        q_s, kc_s, vc_s, rel_sh_s, g_s, s_s, o_cold, bt_s, sl_ts, cu_ts, op_s, mlp_s,
+        psc_s, psl_s, pmp_s, hk_s, gk_s, hm_s, ho_s, hs_s, hr_s, hc_s, hst_s,
+        1, B_s, scale, 4, 64, 128, 0.25, 256, 512, n_h_s - 768, sk, sq, sv,
+    )
+    torch.cuda.synchronize()
+    hh0, mm0 = hst_s.tolist()
+    assert mm0 >= B_s * HKV * 12, f"Expected substantial cold misses, got hits={hh0}, misses={mm0}"
+
+    # Step 2: 100% warm hit repeat step -> must be bitwise identical to Step 1!
+    hst_s.zero_()
+    ext.attn_rel_ts_qjl2_dec_forward(
+        q_s, kc_s, vc_s, rel_sh_s, g_s, s_s, o_warm, bt_s, sl_ts, cu_ts, op_s, mlp_s,
+        psc_s, psl_s, pmp_s, hk_s, gk_s, hm_s, ho_s, hs_s, hr_s, hc_s, hst_s,
+        1, B_s, scale, 4, 64, 128, 0.25, 256, 512, n_h_s - 768, sk, sq, sv,
+    )
+    torch.cuda.synchronize()
+    hh1, mm1 = hst_s.tolist()
+    assert hh1 > 0 and mm1 == 0, f"Expected 100% warm hit after batched fetch, got hits={hh1}, misses={mm1}"
+    assert torch.equal(o_cold, o_warm), "Batched parallel PCIe fetch output mismatch vs warm hit!"
+    print(f"  PASS Inkling TS-QJL2 8-warp batched shared-prefix miss fetch: cold_misses={mm0}, warm_hits={hh1} (bitwise identical!)")
+
     # 5. Kernel microbench at L=8064 (page=192 -> 42 blocks/seq), top_frac=0.125, warm hot-cache!
     print("\n--- Inkling TS-QJL2(K6V4) Kernel Microbench (L=8064, page=192, top_frac=0.125) ---")
     L_mb, page_mb = 8064, 192
@@ -399,7 +503,7 @@ def run_all_tests() -> None:
         ho_mb = torch.full((n_h,), -1, dtype=torch.int32, device=dev)
         hs_mb = torch.zeros((n_h,), dtype=torch.int64, device=dev)
         hr_mb = torch.zeros((n_h,), dtype=torch.int32, device=dev)
-        hc_mb = torch.zeros((4,), dtype=torch.int32, device=dev)
+        hc_mb = torch.zeros((8,), dtype=torch.int32, device=dev)
         hst_mb = torch.zeros((2,), dtype=torch.int64, device=dev)
         psc_mb = torch.empty((B_mb * HKV, 1024), dtype=torch.float32, device=dev)
         psl_mb = torch.empty((B_mb * HKV, 1024), dtype=torch.int32, device=dev)
@@ -439,6 +543,55 @@ def run_all_tests() -> None:
             hh, mm = hst_mb.tolist()
             hr = 100.0 * hh / max(1, hh + mm)
             print(f"  Inkling TS-QJL2 B={B_mb:2d} Q={Q_mb} S={S_mb:2d} L={L_mb}: {us:6.1f} us  (hot_hit={hr:.1f}%, miss={mm})")
+
+    # 6. O(L)-staged WMMA prefill microbench at L=8064 (cold host_k6v4 over PCIe!)
+    print("\n--- Inkling TS-QJL2(K6V4) O(L)-Staged WMMA Prefill Microbench (L=8064, page=192, cold host_k6v4) ---")
+    for B_pf in (1, 2):
+        n_blks = B_pf * blks_per
+        t_sub_h = n_blks * (page_mb // PT) * HKV
+        kv_pf = torch.zeros((n_blks, 2, page_mb, HKV, HALF_B), dtype=torch.uint8, device=dev)
+        kc_pf, vc_pf = kv_pf[:, 0], kv_pf[:, 1]
+        bt_pf = torch.arange(n_blks, dtype=torch.int32, device=dev).view(B_pf, blks_per)
+        hk_pf = ext.alloc_mapped_pinned_u8(t_sub_h * SUB_BYTES, 0)
+        hk_pf.zero_()
+        gk_pf = torch.empty((128, SUB_BYTES), dtype=torch.uint8, device=dev)
+        hm_pf = torch.full((t_sub_h,), -1, dtype=torch.int32, device=dev)
+        ho_pf = torch.full((128,), -1, dtype=torch.int32, device=dev)
+        hs_pf = torch.zeros((128,), dtype=torch.int64, device=dev)
+        hr_pf = torch.zeros((128,), dtype=torch.int32, device=dev)
+        hc_pf = torch.zeros((8,), dtype=torch.int32, device=dev)
+        hst_pf = torch.zeros((2,), dtype=torch.int64, device=dev)
+        pool_pf = (hk_pf, gk_pf, hm_pf, ho_pf, hs_pf, hr_pf, hc_pf, hst_pf, 32, 32, 64)
+        T_pf = B_pf * L_mb
+        q_pfb = torch.randn(T_pf, HQ, HD, dtype=torch.float16, device=dev)
+        r_pfb = torch.randn(T_pf, HQ, D_REL, dtype=torch.float16, device=dev)
+        rp_pfb = torch.randn(D_REL, E_REL, dtype=torch.float16, device=dev)
+        g_pfb = torch.randn(T_pf, HQ * HD, dtype=torch.float16, device=dev)
+        s_pfb = torch.randn(T_pf, HQ, dtype=torch.float16, device=dev)
+        o_pfb = torch.empty_like(q_pfb)
+        sl_pfb = torch.full((B_pf,), L_mb, dtype=torch.int32, device=dev)
+        cu_pfb = torch.arange(0, T_pf + 1, L_mb, dtype=torch.int32, device=dev)
+        for _ in range(3):
+            rel_ts_qjl2_prefill_wmma_cuda(
+                q_pfb, r_pfb, rp_pfb, kc_pf, vc_pf, g_pfb, s_pfb, o_pfb,
+                block_table=bt_pf, cache_seqlens=sl_pfb, cu_seqlens_q=cu_pfb,
+                max_query_len=L_mb, num_actual_tokens=T_pf, softmax_scale=scale,
+                pool=pool_pf, seed_k=sk, seed_v=sv,
+            )
+        torch.cuda.synchronize()
+        s_ev, e_ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        s_ev.record()
+        for _ in range(10):
+            rel_ts_qjl2_prefill_wmma_cuda(
+                q_pfb, r_pfb, rp_pfb, kc_pf, vc_pf, g_pfb, s_pfb, o_pfb,
+                block_table=bt_pf, cache_seqlens=sl_pfb, cu_seqlens_q=cu_pfb,
+                max_query_len=L_mb, num_actual_tokens=T_pf, softmax_scale=scale,
+                pool=pool_pf, seed_k=sk, seed_v=sv,
+            )
+        e_ev.record()
+        torch.cuda.synchronize()
+        ms = s_ev.elapsed_time(e_ev) / 10.0
+        print(f"  Inkling TS-QJL2 Prefill B={B_pf} L={L_mb}: {ms:6.2f} ms ({T_pf / (ms * 1e-3):,.0f} tok/s)")
 
 
 if __name__ == "__main__":

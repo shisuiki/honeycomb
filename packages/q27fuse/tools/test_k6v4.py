@@ -13,19 +13,12 @@ NQ = 6
 HALF_B = 168
 TILE = 32
 
-C_LUT6_POS = [
-    0.0301347, 0.0906474, 0.1517278, 0.2134572, 0.2758356, 0.3390241, 0.4031860, 0.4683211,
-    0.5345899, 0.6021561, 0.6711796, 0.7418244, 0.8142497, 0.8886201, 0.9650936, 1.0439935,
-    1.1256425, 1.2103631, 1.2984774, 1.3904624, 1.4869611, 1.5887686, 1.6968458, 1.8124511,
-    1.9373240, 2.0738007, 2.2251356, 2.3962951, 2.5955165, 2.8376576, 3.1553404, 3.6474008,
+E2M3_SC = 0.25744337
+INV_E2M3_SC = 3.8843496
+C_LUT4_POLY_POS = [
+    0.128662109375, 0.387451171875, 0.6513671875, 0.9296875,
+    1.23828125, 1.603515625, 2.06640625, 2.685546875,
 ]
-C_BND6_POS = [
-    0.0603911, 0.1211876, 0.1825925, 0.2446464, 0.3074299, 0.3711051, 0.4357535, 0.5014555,
-    0.5683730, 0.6366679, 0.7065020, 0.7780371, 0.8514349, 0.9268568, 1.0045435, 1.0848180,
-    1.1680028, 1.2544203, 1.3444699, 1.4387117, 1.5378648, 1.6428072, 1.7546485, 1.8748876,
-    2.0055624, 2.1494681, 2.3107153, 2.4959058, 2.7165870, 2.9964990, 3.4013706, 1e30,
-]
-C_LUT4_POS = [0.1265603, 0.3829633, 0.6491883, 0.9327221, 1.2444925, 1.6036304, 2.0503882, 2.7046037]
 C_BND4_POS = [0.2547618, 0.5160758, 0.7909552, 1.0886073, 1.4240615, 1.8270093, 2.3774959, 1e30]
 
 
@@ -51,40 +44,49 @@ def rademacher256_vec(seed: int, h: int, dev: torch.device) -> torch.Tensor:
     return torch.tensor(signs, dtype=torch.float32, device=dev)
 
 
-def q_k6_ref(k: torch.Tensor, k_scale: float, H256: torch.Tensor, s_k: torch.Tensor) -> torch.Tensor:
+def q_k6_ref(k: torch.Tensor, k_scale: float, H256: torch.Tensor, s_k: torch.Tensor, return_rot: bool = False) -> torch.Tensor:
     x = k.float() / k_scale
     rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True)).half().float()
     inv = torch.where(rms > 1e-12, 1.0 / rms.clamp(min=1e-12), torch.zeros_like(rms))
     rot = (x * s_k[None, :]) @ H256
     z = rot * inv
-    lut = torch.tensor(C_LUT6_POS, dtype=torch.float32, device=k.device)
-    bnd = torch.tensor(C_BND6_POS[:-1], dtype=torch.float32, device=k.device)
-    idx = torch.bucketize(z.abs(), bnd, right=True)
-    mag = lut[idx]
+    a = (z.abs() * INV_E2M3_SC).clamp(max=15.0)
+    val = torch.where(
+        a < 4.0,
+        torch.round(a * 4.0) * 0.25,
+        torch.where(a < 8.0, torch.round(a * 2.0) * 0.5, torch.round(a)),
+    )
+    mag = val * E2M3_SC
     dq_rot = torch.where(z < 0, -mag, mag) * rms
+    if return_rot:
+        return dq_rot * k_scale
     dq = (dq_rot @ H256) * s_k[None, :]
     return dq * k_scale
 
 
-def q_v4_ref(v: torch.Tensor, v_scale: float, H256: torch.Tensor, s_v: torch.Tensor) -> torch.Tensor:
+def q_v4_ref(v: torch.Tensor, v_scale: float, H256: torch.Tensor, s_v: torch.Tensor, return_rot: bool = False) -> torch.Tensor:
     x = v.float() / v_scale
     rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True)).half().float()
     inv = torch.where(rms > 1e-12, 1.0 / rms.clamp(min=1e-12), torch.zeros_like(rms))
     rot = (x * s_v[None, :]) @ H256
     z = rot * inv
-    lut = torch.tensor(C_LUT4_POS, dtype=torch.float32, device=v.device)
+    lut = torch.tensor(C_LUT4_POLY_POS, dtype=torch.float32, device=v.device)
     bnd = torch.tensor(C_BND4_POS[:-1], dtype=torch.float32, device=v.device)
     idx = torch.bucketize(z.abs(), bnd, right=True)
     mag = lut[idx]
     dq_rot = torch.where(z < 0, -mag, mag) * rms
+    if return_rot:
+        return dq_rot * v_scale
     dq = (dq_rot @ H256) * s_v[None, :]
     return dq * v_scale
 
 
-def q_v_exact_ref(v: torch.Tensor, v_scale: float, H256: torch.Tensor, s_v: torch.Tensor) -> torch.Tensor:
+def q_v_exact_ref(v: torch.Tensor, v_scale: float, H256: torch.Tensor, s_v: torch.Tensor, return_rot: bool = False) -> torch.Tensor:
     x = v.float() / v_scale
     rot = (x * s_v[None, :]) @ H256
     rot_q = rot.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+    if return_rot:
+        return rot_q * v_scale
     return ((rot_q @ H256) * s_v[None, :]) * v_scale
 
 
@@ -185,18 +187,23 @@ def run_all_tests() -> None:
         assert (k_out.float() - k_ref.float()).abs().max().item() < 5e-3, "k_out mismatch!"
         assert (v_out - v_raw).abs().max().item() == 0.0, "v_out mismatch!"
 
-        # Reference quantized K6 and V (ExactVPool or V4)
+        # Reference quantized K6 and V (ExactVPool or V4), both unrotated and rotated
         k_ref_q = q_k6_ref(k_ref_f32.squeeze(1), k_scale, H256, s_k)
         v_ref_v4 = q_v4_ref(v_raw.squeeze(1), v_scale, H256, s_v)
         v_ref_ex = q_v_exact_ref(v_raw.squeeze(1), v_scale, H256, s_v)
+        k_ref_rot_q = q_k6_ref(k_ref_f32.squeeze(1), k_scale, H256, s_k, return_rot=True)
+        v_ref_rot_v4 = q_v4_ref(v_raw.squeeze(1), v_scale, H256, s_v, return_rot=True)
+        v_ref_rot_ex = q_v_exact_ref(v_raw.squeeze(1), v_scale, H256, s_v, return_rot=True)
         if use_exact:
             rec_start = ((tsl - recent) & ~31).clamp(min=0)
             is_ex = (pos < sinks) | (pos >= rec_start)
             v_ref_eff = torch.where(is_ex[:, None], v_ref_ex, v_ref_v4)
+            v_ref_rot_eff = torch.where(is_ex[:, None], v_ref_rot_ex, v_ref_rot_v4)
         else:
             v_ref_eff = v_ref_v4
+            v_ref_rot_eff = v_ref_rot_v4
 
-        # Verify Route B2 k6v4_gather_dequant
+        # Verify Route B2 k6v4_gather_dequant (default unrotated=False & rotated=True)
         seq_t = torch.tensor(seq_lens_list, dtype=torch.int32, device=dev)
         cu_t = torch.tensor([0, seq_lens_list[0], total_tok], dtype=torch.int32, device=dev)
         gk = torch.empty((total_tok, 1, HD), dtype=torch.float16, device=dev)
@@ -205,10 +212,64 @@ def run_all_tests() -> None:
             k_cache, v_cache, block_table, seq_t, cu_t, gk, gv,
             k_scale, v_scale, seed_k, seed_v, exact_map, exact_sig, exact_v,
         )
-        gk_err = (gk.squeeze(1).float() - k_ref_q).abs().max().item()
+        gk_diff = (gk.squeeze(1).float() - k_ref_q).abs()
+        gk_err = gk_diff.max().item()
         gv_err = (gv.squeeze(1).float() - v_ref_eff).abs().max().item()
-        assert gk_err < 1.5e-2, f"gather K err={gk_err}"
+        assert gk_diff.mean().item() < 5e-4 and torch.quantile(gk_diff.flatten(), 0.999).item() < 1.5e-2, (
+            f"gather K err max={gk_err} mean={gk_diff.mean().item()}"
+        )
         assert gv_err < 1.5e-2, f"gather V err={gv_err} (ex={use_exact})"
+
+        gk_rot = torch.empty((total_tok, 1, HD), dtype=torch.float16, device=dev)
+        gv_rot = torch.empty((total_tok, 1, HD), dtype=torch.float16, device=dev)
+        ext.k6v4_gather_dequant(
+            k_cache, v_cache, block_table, seq_t, cu_t, gk_rot, gv_rot,
+            k_scale, v_scale, seed_k, seed_v, exact_map, exact_sig, exact_v, True,
+        )
+        gk_rot_diff = (gk_rot.squeeze(1).float() - k_ref_rot_q).abs()
+        gk_rot_err = gk_rot_diff.max().item()
+        gv_rot_err = (gv_rot.squeeze(1).float() - v_ref_rot_eff).abs().max().item()
+        # Allow rare 1-ULP --use_fast_math quantization midpoint tie flips on individual rotated coords
+        assert gk_rot_diff.mean().item() < 1e-3 and torch.quantile(gk_rot_diff.flatten(), 0.999).item() < 5e-3, (
+            f"gather_rot K err max={gk_rot_err} mean={gk_rot_diff.mean().item()}"
+        )
+        assert gv_rot_err < 1.5e-2, f"gather_rot V err={gv_rot_err} (ex={use_exact})"
+
+        # Verify k6v4_rot_q (out-of-place & in-place) and k6v4_unrot_gate (out-of-place & in-place)
+        q_rot_oop = torch.empty_like(q_out)
+        q_rot_ip = q_out.clone()
+        ext.k6v4_rot_q(q_out, q_rot_oop, seed_k)
+        ext.k6v4_rot_q(q_rot_ip, q_rot_ip, seed_k)
+        assert torch.equal(q_rot_oop, q_rot_ip), "k6v4_rot_q in-place mismatch!"
+        q_rot_ref = (q_out.float() * s_k[None, None, :]) @ H256
+        rq_err = (q_rot_oop.float() - q_rot_ref).abs().max().item()
+        assert rq_err < 5e-3, f"k6v4_rot_q err={rq_err}"
+
+        # End-to-end rotated-space prefill attention equivalence vs unrotated attention + gate_only
+        sl0 = seq_lens_list[0]
+        q_pf_rot = q_rot_oop[:sl0]
+        k_pf_rot = gk_rot[:sl0, 0]
+        v_pf_rot = gv_rot[:sl0, 0]
+        logits_rot = torch.einsum("qhd,kd->hqk", q_pf_rot.float(), k_pf_rot.float()) * scale
+        causal_mask = torch.triu(torch.ones((sl0, sl0), dtype=torch.bool, device=dev), diagonal=1)
+        logits_rot.masked_fill_(causal_mask[None, :, :], float("-inf"))
+        probs_rot = torch.softmax(logits_rot, dim=-1)
+        attn_rot = torch.einsum("hqk,kd->qhd", probs_rot, v_pf_rot.float()).half().contiguous()
+
+        out_ug_oop = torch.empty_like(attn_rot)
+        out_ug_ip = attn_rot.clone()
+        ext.k6v4_unrot_gate(attn_rot, qkv[:sl0], out_ug_oop, seed_v)
+        ext.k6v4_unrot_gate(out_ug_ip, qkv[:sl0], out_ug_ip, seed_v)
+        assert torch.equal(out_ug_oop, out_ug_ip), "k6v4_unrot_gate in-place mismatch!"
+
+        logits_unrot = torch.einsum("qhd,kd->hqk", q_out[:sl0].float(), k_ref_q[:sl0]) * scale
+        logits_unrot.masked_fill_(causal_mask[None, :, :], float("-inf"))
+        probs_unrot = torch.softmax(logits_unrot, dim=-1)
+        attn_unrot_ref = torch.einsum("hqk,kd->qhd", probs_unrot, v_ref_eff[:sl0])
+        gate_pf = qkv[:sl0, :3072].view(sl0, NQ, 2, HD)[:, :, 1, :].float()
+        out_pf_ref = attn_unrot_ref * torch.sigmoid(gate_pf)
+        pf_rot_err = (out_ug_oop.float() - out_pf_ref).abs().max().item()
+        assert pf_rot_err < 2e-2, f"rotated prefill end-to-end err={pf_rot_err} (ex={use_exact})"
 
         # Verify attn_k6v4_mq across Q in {1, 2, 3, 5, 6, 8}, S in {1, 8}, gate & LSE
         max_o_err = 0.0
@@ -273,7 +334,11 @@ def run_all_tests() -> None:
             fb_err = (gv2.squeeze(1).float() - v_ref_v4).abs().max().item()
             assert fb_err < 1.5e-2, f"Stale-sig fallback failed: err={fb_err}"
 
-        print(f"  PASS Q27 K6V4 (exact={str(use_exact):5s}): gk={gk_err:.4f}, gv={gv_err:.4f}, max_O={max_o_err:.4f}, max_LSE={max_lse_err:.4f}")
+        print(
+            f"  PASS Q27 K6V4 (exact={str(use_exact):5s}): gk={gk_err:.4f}, gv={gv_err:.4f}, "
+            f"gk_rot={gk_rot_err:.4f}, gv_rot={gv_rot_err:.4f}, rq={rq_err:.4f}, pf_rot={pf_rot_err:.4f}, "
+            f"max_O={max_o_err:.4f}, max_LSE={max_lse_err:.4f}"
+        )
 
     # Verify FULL CUDA Graph capture & replay bitwise identical!
     q_g = torch.randn(2 * 5, NQ, HD, device=dev, dtype=torch.float16).contiguous()

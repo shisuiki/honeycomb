@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Adaptive speculative verify-width K(C) controller for Inkling-2-Mini (DSpark & DFly2-KV) on 1Cat-vLLM v1.5.4.
+"""Adaptive speculative verify-width K(C) controller for Inkling-2-Mini (DFly2-KV) on 1Cat-vLLM v1.5.5b.
 
 Configured via `INKLING_SPEC_K="K1@n1,K2@n2,..."` (same syntax as `q27fuse.spec_k`), e.g.:
   - Static sweep:  `INKLING_SPEC_K="3@1"` (always verify K=3 draft tokens)
-  - Adaptive K(C): `INKLING_SPEC_K="7@1,4@7,3@13,2@25"` (shrink K as concurrency rises)
+  - Adaptive K(C): `INKLING_SPEC_K="7@1,5@2,3@4"` (shrink K as concurrency rises)
 
 Zero edits to 1Cat-vLLM site-packages:
   1. AsyncScheduler._update_after_schedule: sets `_spec_token_placeholders = (-1,) * k`
      for the step's active request count `num_reqs`.
   2. Target CudaGraphManager._init_candidates: adds FULL uniform-decode graphs for
      `q = k + 1` tokens/req over every active `(k, lo, hi)` range.
-  3. Inkling2DSparkSpeculator: runs only `k_eff` Markov steps & `k_eff` LM-head base-logit
-     rows per request inside FULL draft graphs (skipping drafting completely when `k == 0`)
-     and reports `k` via `next_num_draft_tokens()`.
+  3. Inkling2DFly2Speculator: runs only `k_eff` Stage C head slots inside per-(B_pad, k)
+     FULL draft graphs (skipping drafting completely when `k == 0`) and reports `k` via
+     `next_num_draft_tokens()`.
 """
 
 from __future__ import annotations
@@ -154,14 +154,14 @@ def _patch_target_graphs(cfg: list[tuple[int, int]]) -> None:
     def _init_candidates(self):
         # Only patch the target model's ModelCudaGraphManager (not DFlashCudaGraphManager).
         sc = self.vllm_config.speculative_config
-        is_target_dspark = (
+        is_target_dfly2 = (
             isinstance(self, CU.ModelCudaGraphManager)
             and sc is not None
             and sc.method in ("dflash", "draft_model")
         )
-        max_k = sc.num_speculative_tokens if is_target_dspark else 0
-        rng = k_ranges(cfg, max_k, self.max_num_reqs) if is_target_dspark else []
-        if is_target_dspark:
+        max_k = sc.num_speculative_tokens if is_target_dfly2 else 0
+        rng = k_ranges(cfg, max_k, self.max_num_reqs) if is_target_dfly2 else []
+        if is_target_dfly2:
             for k, _, _ in rng:
                 q = k + 1
                 if 1 <= q <= self.decode_query_len and q not in self.decode_query_lens:
@@ -169,7 +169,7 @@ def _patch_target_graphs(cfg: list[tuple[int, int]]) -> None:
         orig(self)
         mode = self.cudagraph_mode.decode_mode() if self.cudagraph_mode else None
         if not (
-            is_target_dspark
+            is_target_dfly2
             and mode == CUDAGraphMode.FULL
             and self.cudagraph_mode.separate_routine()
             and self._candidates

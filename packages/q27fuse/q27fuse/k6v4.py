@@ -3,17 +3,16 @@
 Activated only when Q27_K6V4=1 (mutually exclusive with Q27_K8V4, Q27_TS_QJL2; zero impact when unset/0).
 
 Storage layout inside standard vLLM kv_cache [num_blocks, 2, page, Hkv, 168] uint8 (336 B/tok, 1.524x over FP8):
-  - Region 0 (K4_hi):   [page, Hkv, 128] uint8  sign + top-3 mag bits of H_256(D_K k) (16B-aligned)
-  - Region 1 (K2_lo):   [page, Hkv, 64]  uint8  bottom-2 mag bits of H_256(D_K k)     (16B-aligned)
-  - Region 2 (V4):      [page, Hkv, 128] uint8  4-bit Lloyd-Max codes of H_256(D_V v) (16B-aligned)
-  - Region 3 (KV_meta): [page, Hkv, 8]   fp16   [k_rms, v_rms, ...]                   (16B-aligned)
-  100% compatible with vLLM APC, KV eviction, MTP4, DFly2-KV, and native CPU KV offloading without core vLLM edits.
+  - Region 0 (K4_hi):   [page, Hkv, 128] uint8  sign + top-3 FP6 E2M3 bits of H_256(D_K k) (16B-aligned, byte-paired)
+  - Region 1 (K2_lo):   [page, Hkv, 64]  uint8  bottom-2 FP6 E2M3 bits of H_256(D_K k)     (16B-aligned, byte-paired)
+  - Region 2 (V4):      [page, Hkv, 128] uint8  4-bit V4 codes of H_256(D_V v)             (16B-aligned, byte-paired)
+  - Region 3 (KV_meta): [page, Hkv, 8]   fp16   [k_rms, v_rms, ...]                        (16B-aligned)
+  100% compatible with vLLM APC, KV eviction, DFly2-KV, and native CPU KV offloading without core vLLM edits.
 
 Environment flags:
   Q27_K6V4=1            Enable TurboQuant K6V4 paged KV cache (default 0)
   Q27_K6V4_SINKS=64     Keep first S tokens (rounded to multiple of 32) in rotated Exact-FP8 V via ExactVPool (0 disables)
   Q27_K6V4_RECENT=256   Keep last W tokens/seq (rounded to multiple of 32) in rotated Exact-FP8 V via ExactVPool (0 disables)
-  Q27_K6V4_MTP=1        Also compress MTP0 drafter KV cache (default 1; keeps hybrid allocator aligned)
   Q27_K6V4_POOL_SLOTS=0 Optional override for ExactVPool total 32-token tile slots per layer (0 = auto)
   Q27_K6V4_S=128        Max KV split count (default 128)
 """
@@ -298,7 +297,12 @@ def _install_hybrid_block_sizing(mtp_on: bool) -> None:
             return orig_fn(cls, vllm_config)
 
         orig_get_hs = mc.get_head_size
-        if not getattr(cc, "user_specified_block_size", False) and (cc.block_size or 0) > 256:
+        if (cc.block_size or 0) > 256 and getattr(cc, "mamba_cache_mode", None) == "align":
+            cc.block_size = 32
+            cc.user_specified_block_size = False
+            cc.mamba_block_size = None
+            cc.user_specified_mamba_block_size = False
+        elif not getattr(cc, "user_specified_block_size", False) and (cc.block_size or 0) > 256:
             cc.block_size = 32
             if not getattr(cc, "user_specified_mamba_block_size", False):
                 cc.mamba_block_size = None
@@ -309,10 +313,35 @@ def _install_hybrid_block_sizing(mtp_on: bool) -> None:
             mc.get_head_size = orig_get_hs
         if cc.block_size and (cc.block_size % TILE) != 0:
             cc.block_size = ((cc.block_size + TILE - 1) // TILE) * TILE
+        mbs = getattr(cc, "mamba_block_size", None)
+        if isinstance(mbs, int) and mbs > 0 and cc.block_size and (mbs % cc.block_size) != 0:
+            cc.mamba_block_size = ((mbs + cc.block_size - 1) // cc.block_size) * cc.block_size
+        ret = getattr(cc, "prefix_cache_retention_interval", None)
+        bs_eff = max(cc.block_size or 0, getattr(cc, "mamba_block_size", None) or 0)
+        if isinstance(ret, int) and ret > 0 and bs_eff > 0 and (ret % bs_eff) != 0:
+            cc.prefix_cache_retention_interval = ((ret + bs_eff - 1) // bs_eff) * bs_eff
         return res
 
     Platform.update_block_size_for_backend = _k6v4_update_block_size
     Platform._q27_k6v4_bs_patched = True
+
+    try:
+        from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+        if not getattr(KVCacheCoordinator, "_q27_k6v4_ret_patched", False):
+            orig_cfg_ret = KVCacheCoordinator.configure_prefix_cache_retention
+
+            def _k6v4_configure_prefix_cache_retention(self, interval: int):
+                if isinstance(interval, int) and interval > 0:
+                    mamba = [m for m in self.single_type_managers if hasattr(m, "block_size")]
+                    alignment = getattr(self, "lcm_block_size", mamba[0].block_size if mamba else 0)
+                    if alignment and alignment > 0 and (interval % alignment) != 0:
+                        interval = ((interval + alignment - 1) // alignment) * alignment
+                return orig_cfg_ret(self, interval)
+
+            KVCacheCoordinator.configure_prefix_cache_retention = _k6v4_configure_prefix_cache_retention
+            KVCacheCoordinator._q27_k6v4_ret_patched = True
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _make_k6v4_impl_forward(owner_mod):
@@ -348,6 +377,26 @@ def _make_k6v4_impl_forward(owner_mod):
     ) -> torch.Tensor:
         assert output is not None
         if attn_metadata is None:
+            if not torch.cuda.is_current_stream_capturing() and output.is_cuda and output.numel() >= 6 * 256:
+                q_prof = output.view(-1, 6, 256)
+                _dense_prefill.profile_sm70_prefill_workspace(q_prof, 1)
+                _dense_prefill.profile_sm70_long_prefix_workspaces(
+                    q_prof,
+                    num_kv_heads=1,
+                    max_model_len=32768,
+                    kv_block_size=2048,
+                    fp8_bridge=False,
+                )
+                if tag == "L3":
+                    _get_pad = getattr(_dense_prefill, "_get_sm70_79t_q8192_padding_workspace", None)
+                    if _get_pad is not None:
+                        _get_pad(q_prof[:1].unsqueeze(0), 4096)
+                    _get_skv = getattr(_dense_prefill, "_get_prefill_dense_splitkv_workspace", None)
+                    if _get_skv is not None and q_prof.shape[0] >= 64:
+                        _get_skv(q_prof[:64].unsqueeze(0))
+                    # Reserve headroom for ExactVPool (~52 MiB) + Route B2 k_all/v_all + workspaces
+                    _res = torch.empty((160 * 1024 * 1024,), dtype=torch.uint8, device=output.device)
+                    del _res
             return output.fill_(0)
 
         ext = k6v4_ext()
@@ -460,12 +509,12 @@ def _make_k6v4_impl_forward(owner_mod):
 
         # Exact GPU seq_lens (never rely on seq_lens_cpu, which may be an upper bound under async spec!)
         seq_lens_gpu = attn_metadata.seq_lens[:num_seqs].contiguous() if num_seqs > 0 else attn_metadata.seq_lens[:0]
-        seq_lens_exact_cpu = seq_lens_gpu.cpu() if (has_prefix or (recent > 0 and em is not None)) else None
-
+        seq_lens_auth = None
         tok_seq_lens = None
         if recent > 0 and em is not None and num_seqs > 0:
+            seq_lens_auth = seq_lens_gpu.cpu()
             q_lens_cpu = qsl[1:] - qsl[:-1]
-            tsl = torch.repeat_interleave(seq_lens_exact_cpu.to(torch.int32), q_lens_cpu.to(torch.int64))
+            tsl = torch.repeat_interleave(seq_lens_auth.to(torch.int32), q_lens_cpu.to(torch.int64))
             if tsl.numel() < N:
                 pad = torch.zeros((N - tsl.numel(),), dtype=torch.int32)
                 tsl = torch.cat([tsl, pad], dim=0)
@@ -505,13 +554,9 @@ def _make_k6v4_impl_forward(owner_mod):
             ext.k6v4_gate_only(output, qkv, output)
             return output
 
-        # Route B2: Warm / chunked prefill — write new tokens to K6V4 cache, then gather+dequant full KV
-        if ("route_b2", tag) not in _SEEN and dev.index == 0:
-            _SEEN.add(("route_b2", tag))
-            log.warning(
-                "q27fuse.k6v4: Route B2 warm/chunked prefill active (%s, seqs=%d, S=%d, W=%d)",
-                tag, num_seqs, sinks, recent,
-            )
+        # Route B2: Warm / chunked / mixed prefill+decode
+        #   - Decode seqs (1 <= q_len <= 8): grouped by q_len -> direct attn_k6v4_mq (zero gather_dequant!)
+        #   - Prefill seqs (q_len > 8): rotated-space gather_dequant(rotated=True) + rot_q + FA2-d256 + unrot_gate
         ext.k6v4_prep_write(
             qkv, positions,
             owner_mod._k6v4_q_norm_w1p, owner_mod._k6v4_k_norm_w1p,
@@ -522,43 +567,199 @@ def _make_k6v4_impl_forward(owner_mod):
             eps, k_scale, v_scale, seed_k, seed_v,
         )
 
-        cu_kv_cpu = torch.zeros((num_seqs + 1,), dtype=torch.int32)
-        if num_seqs > 0:
-            torch.cumsum(seq_lens_exact_cpu, dim=0, out=cu_kv_cpu[1:])
-        total_kv = int(cu_kv_cpu[-1].item())
-        cu_kv_gpu = cu_kv_cpu.to(dev, non_blocking=True)
-
-        k_all = torch.empty((total_kv, 1, 256), dtype=dtype, device=dev)
-        v_all = torch.empty((total_kv, 1, 256), dtype=dtype, device=dev)
-        if total_kv > 0:
-            ext.k6v4_gather_dequant(
-                k_cache, v_cache, attn_metadata.block_table[:num_seqs],
-                seq_lens_gpu, cu_kv_gpu, k_all, v_all,
-                k_scale, v_scale, seed_k, seed_v, em, es, ev,
-            )
-
-        flash_attn_func = _ops.get_flash_ops()[0]
+        qsl_list = qsl.tolist()
+        dec_groups: dict[int, list[tuple[int, int, int]]] = {}
+        pf_seqs: list[tuple[int, int, int]] = []
         for b_i in range(num_seqs):
-            qs = int(qsl[b_i].item())
-            qe = int(qsl[b_i + 1].item())
-            ks = int(cu_kv_cpu[b_i].item())
-            ke = int(cu_kv_cpu[b_i + 1].item())
-            if qe <= qs:
+            qs = int(qsl_list[b_i])
+            qe = int(qsl_list[b_i + 1])
+            q_len = qe - qs
+            if q_len <= 0:
                 continue
-            if ke <= ks:
-                output[qs:qe].zero_()
-                continue
-            flash_attn_func(
-                q_full[qs:qe].unsqueeze(0),
-                k_all[ks:ke].unsqueeze(0),
-                v_all[ks:ke].unsqueeze(0),
-                softmax_scale=scale,
-                causal=True,
-                out=output[qs:qe].unsqueeze(0),
+            if q_len <= 8:
+                dec_groups.setdefault(q_len, []).append((b_i, qs, qe))
+            else:
+                pf_seqs.append((b_i, qs, qe))
+
+        if ("route_b2", tag) not in _SEEN and dev.index == 0:
+            _SEEN.add(("route_b2", tag))
+            log.warning(
+                "q27fuse.k6v4: Route B2 split decode/prefill active (%s, dec_seqs=%d, pf_seqs=%d, S=%d, W=%d)",
+                tag, sum(len(v) for v in dec_groups.values()), len(pf_seqs), sinks, recent,
             )
+
+        # B2.1: Decode / verify groups (1 <= q_len <= 8) via direct split-KV HMMA.884 attn_k6v4_mq (+ fused gate)
+        if dec_groups:
+            po, pml, _ = _ensure_workspace(dev, 1)
+            use_ex = (em is not None) and (es is not None) and (ev is not None)
+            for Q_g, items in dec_groups.items():
+                B_g = len(items)
+                b0 = items[0][0]
+                seqs_contig = (items[-1][0] - b0 == B_g - 1)
+                tok0 = items[0][1]
+                tok1 = items[-1][2]
+                toks_contig = (tok1 - tok0 == B_g * Q_g)
+
+                if seqs_contig:
+                    bt_g = attn_metadata.block_table[b0 : b0 + B_g]
+                    sl_g = seq_lens_gpu[b0 : b0 + B_g]
+                else:
+                    b_idx = torch.tensor([it[0] for it in items], dtype=torch.int64, device=dev)
+                    bt_g = attn_metadata.block_table.index_select(0, b_idx).contiguous()
+                    sl_g = seq_lens_gpu.index_select(0, b_idx).contiguous()
+
+                if toks_contig:
+                    q_g = q_full[tok0:tok1]
+                    if not q_g.is_contiguous():
+                        q_g = q_g.contiguous()
+                    qkv_g = qkv[tok0:tok1]
+                    if qkv_g.stride(1) != 1:
+                        qkv_g = qkv_g.contiguous()
+                    out_slice = output[tok0:tok1]
+                    out_direct = out_slice.is_contiguous()
+                    out_g = out_slice if out_direct else torch.empty_like(q_g)
+                    tok_idx = None
+                else:
+                    if Q_g == 1:
+                        tok_idx = torch.tensor([it[1] for it in items], dtype=torch.int64, device=dev)
+                    else:
+                        tok_idx = torch.tensor(
+                            [t for _, qs, qe in items for t in range(qs, qe)],
+                            dtype=torch.int64,
+                            device=dev,
+                        )
+                    q_g = q_full.index_select(0, tok_idx).contiguous()
+                    qkv_g = qkv.index_select(0, tok_idx).contiguous()
+                    out_g = torch.empty_like(q_g)
+                    out_direct = False
+
+                if Q_g == 1:
+                    per_row_lens = sl_g.contiguous()
+                else:
+                    offs = _get_offsets(dev, Q_g)
+                    per_row_lens = (sl_g[:, None] + offs[None, :]).clamp_(min=0).reshape(-1).contiguous()
+
+                S_req = _pick_splits(B_g, Q_g)
+                n_po, n_pml = ext.k6v4_workspace(B_g, S_req, Q_g, use_ex)
+                po_g = po if n_po <= po.numel() else torch.empty((n_po,), dtype=torch.float32, device=dev)
+                pml_g = pml if n_pml <= pml.numel() else torch.empty((n_pml,), dtype=torch.float32, device=dev)
+
+                ext.attn_k6v4_mq(
+                    q_g, k_cache, v_cache, bt_g,
+                    per_row_lens, out_g, po_g, pml_g,
+                    scale, k_scale, v_scale, Q_g, S_req, 1, seed_k, seed_v,
+                    qkv_g, None, em, es, ev,
+                )
+                if not out_direct:
+                    if tok_idx is None:
+                        output[tok0:tok1].copy_(out_g)
+                    else:
+                        output.index_copy_(0, tok_idx, out_g)
+
+        # B2.2: Prefill sequences (q_len > 8) via rotated-space gather_dequant + FA2-d256 + unrot_gate
+        if pf_seqs:
+            # Always read authoritative device seq_lens (under async spec decode, attn_metadata.seq_lens_cpu
+            # is an upper bound; slicing k_all/v_all with an upper bound exposes uninitialized NaNs!)
+            seq_lens_cpu = seq_lens_auth if seq_lens_auth is not None else seq_lens_gpu.cpu()
+            P = len(pf_seqs)
+            pb0 = pf_seqs[0][0]
+            if pf_seqs[-1][0] - pb0 == P - 1:
+                pf_bt = attn_metadata.block_table[pb0 : pb0 + P]
+                pf_sl_gpu = seq_lens_gpu[pb0 : pb0 + P].contiguous()
+                pf_sl_cpu = seq_lens_cpu[pb0 : pb0 + P]
+            else:
+                pf_b_cpu = torch.tensor([it[0] for it in pf_seqs], dtype=torch.int64)
+                pf_b_gpu = pf_b_cpu.to(dev, non_blocking=True)
+                pf_bt = attn_metadata.block_table.index_select(0, pf_b_gpu).contiguous()
+                pf_sl_gpu = seq_lens_gpu.index_select(0, pf_b_gpu).contiguous()
+                pf_sl_cpu = seq_lens_cpu.index_select(0, pf_b_cpu)
+
+            pf_cu_kv_cpu = torch.zeros((P + 1,), dtype=torch.int32)
+            torch.cumsum(pf_sl_cpu, dim=0, out=pf_cu_kv_cpu[1:])
+            total_pf_kv = int(pf_cu_kv_cpu[-1].item())
+
+            if total_pf_kv > 0:
+                pf_cu_kv_gpu = pf_cu_kv_cpu.to(dev, non_blocking=True)
+                k_all = torch.empty((total_pf_kv, 1, 256), dtype=dtype, device=dev)
+                v_all = torch.empty((total_pf_kv, 1, 256), dtype=dtype, device=dev)
+                ext.k6v4_gather_dequant(
+                    k_cache, v_cache, pf_bt,
+                    pf_sl_gpu, pf_cu_kv_gpu, k_all, v_all,
+                    k_scale, v_scale, seed_k, seed_v, em, es, ev,
+                    True,
+                )
+
+                try_fa2 = getattr(_dense_prefill, "try_sm70_fa2_d256_prefill", None)
+                uni_cu = getattr(_dense_prefill, "uniform_cu_seqlens", None)
+                flash_attn_func = None
+
+                for p_i, (_, qs, qe) in enumerate(pf_seqs):
+                    q_len = qe - qs
+                    ks = int(pf_cu_kv_cpu[p_i].item())
+                    ke = int(pf_cu_kv_cpu[p_i + 1].item())
+                    kv_len = ke - ks
+                    if q_len <= 0:
+                        continue
+                    if kv_len <= 0:
+                        output[qs:qe].zero_()
+                        continue
+
+                    q_pf = q_full[qs:qe]
+                    if not q_pf.is_contiguous():
+                        q_pf = q_pf.contiguous()
+                    ext.k6v4_rot_q(q_pf, q_pf, seed_k)
+
+                    out_pf = output[qs:qe]
+                    out_pf_direct = out_pf.is_contiguous()
+                    out_pf_buf = out_pf if out_pf_direct else torch.empty_like(q_pf)
+
+                    fa_out = None
+                    if try_fa2 is not None and uni_cu is not None and q_len >= 64:
+                        cu_q_1, cu_k_1 = uni_cu(
+                            q_pf, batch_size=1, query_len=q_len, kv_len=kv_len
+                        )
+                        fa_out = try_fa2(
+                            q_pf.unsqueeze(0),
+                            k_all[ks:ke].unsqueeze(0),
+                            v_all[ks:ke].unsqueeze(0),
+                            cu_seqlens_q=cu_q_1,
+                            cu_seqlens_k=cu_k_1,
+                            max_seqlen_q=q_len,
+                            max_seqlen_k=kv_len,
+                            softmax_scale=scale,
+                            causal=True,
+                            window_size=(-1, -1),
+                            out=out_pf_buf.unsqueeze(0),
+                        )
+                    if fa_out is None:
+                        if flash_attn_func is None:
+                            flash_attn_func = _ops.get_flash_ops()[0]
+                        flash_attn_func(
+                            q_pf.unsqueeze(0),
+                            k_all[ks:ke].unsqueeze(0),
+                            v_all[ks:ke].unsqueeze(0),
+                            softmax_scale=scale,
+                            causal=True,
+                            out=out_pf_buf.unsqueeze(0),
+                        )
+                    else:
+                        fa_t = fa_out[0] if isinstance(fa_out, tuple) else fa_out
+                        if isinstance(fa_t, torch.Tensor) and fa_t.data_ptr() != out_pf_buf.data_ptr():
+                            out_pf_buf.copy_(fa_t.view_as(out_pf_buf))
+
+                    qkv_pf = qkv[qs:qe]
+                    if qkv_pf.stride(1) != 1 or (qkv_pf.data_ptr() & 15) != 0:
+                        qkv_pf = qkv_pf.contiguous()
+                    ext.k6v4_unrot_gate(out_pf_buf, qkv_pf, out_pf_buf, seed_v)
+                    if not out_pf_direct:
+                        out_pf.copy_(out_pf_buf)
+            else:
+                for _, qs, qe in pf_seqs:
+                    if qe > qs:
+                        output[qs:qe].zero_()
+
         if num_actual < N:
             output[num_actual:].zero_()
-        ext.k6v4_gate_only(output, qkv, output)
         return output
 
     return k6v4_impl_forward

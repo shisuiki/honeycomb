@@ -1,0 +1,154 @@
+"""Q4S (Qwen4-35B-A3B-NVFP4) 1Cat-vLLM v1.6.0 auto-profile hook.
+
+Preserves 1Cat-vLLM v1.6.0's native Qwen4-35B-A3B defaults (sharded H=2048 HCX LL AllReduce,
+native K=128 signed-INT8 QPN8 GDN/QSA/out_proj, GPU-resident FP16 QSA KV, native HMMA D=256
+Page4 prefill, and hybrid pinned PLE) while enforcing our serving policy:
+  - Default speculation is either No-Spec (opt out of v1.6.0's auto-MTP4 head) or Zero-KV
+    `DFly2-KV` when `Q4S_DFLY2_CKPT` is set (`gamma=7`, `0 B` draft KV, `DCP=1`).
+  - Never activates the target MTP head or DFlash2/DSpark2.
+
+Opt out with `Q4S_PROFILE=0`.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any
+
+try:
+    from vllm.logger import init_logger
+
+    log = init_logger("vllm.q4sfuse.profile")
+except Exception:
+    log = logging.getLogger("q4sfuse.profile")
+
+_INSTALLED = False
+
+
+def is_q4s_config(hf_cfg: Any) -> bool:
+    if hf_cfg is None:
+        return False
+    archs = set(getattr(hf_cfg, "architectures", None) or ())
+    if archs & {
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+    }:
+        return True
+    tc = getattr(hf_cfg, "text_config", hf_cfg)
+    mt = str(getattr(tc, "model_type", "") or "").lower()
+    hs = int(getattr(tc, "hidden_size", 0) or 0)
+    return ("qwen4_moe" in mt or "qwen4_exp" in mt) and hs == 2048
+
+
+def install() -> None:
+    global _INSTALLED
+    if _INSTALLED or os.environ.get("Q4S_PROFILE", "1") == "0":
+        return
+    _INSTALLED = True
+
+    try:
+        import vllm.sm70_profiles.auto_profile as ap
+    except Exception as exc:
+        log.debug("q4sfuse.profile: auto_profile unavailable (%s)", exc)
+        return
+
+    if getattr(ap.resolve_sm70_auto_profile, "_q4s_profile_wrapped", False):
+        return
+
+    orig_resolve = ap.resolve_sm70_auto_profile
+
+    def _wrapped_resolve(engine_args: Any, model_config: Any, *args: Any, **kwargs: Any):
+        hf_cfg = getattr(model_config, "hf_config", None)
+        is_q4s = is_q4s_config(hf_cfg)
+
+        from . import dfly2 as _dfly2_mod
+        from . import ple_bf16 as _ple_bf16_mod
+
+        dfly2_active = _dfly2_mod.enabled()
+        bf16_ple_active = _ple_bf16_mod.is_active()
+
+        # When running Q4S without DFly2 and without explicit speculative CLI flags, opt out of
+        # 1Cat-vLLM v1.6.0's automatic MTP4 head so default mode is clean No-Spec.
+        explicit_flags, explicit_kc_keys = ap._extract_explicit_cli_flags(kwargs.get("argv"))
+        kc = getattr(engine_args, "kernel_config", None)
+        if kc is not None:
+            explicit_kc_keys = set(explicit_kc_keys) | set(
+                getattr(kc, "model_fields_set", ()) or ()
+            )
+        spec_explicit = bool(
+            getattr(engine_args, "speculative_config", None) is not None
+            or getattr(engine_args, "spec_method", None)
+            or getattr(engine_args, "spec_model", None)
+            or getattr(engine_args, "spec_tokens", None)
+            or (explicit_flags & {"speculative_config", "spec_method", "spec_model", "spec_tokens"})
+        )
+
+        # When upstream BF16 PLE shards are present (default ON), serve BOTH prefill and decode
+        # directly from the 4x TP ranks' UVA pinned-host BF16 table (9.54 GiB/rank, 0 GPU VRAM)
+        # without spawning a redundant FP8 disk-offload PleOffloadWorker.
+        explicit_ple_offload = any(
+            k in os.environ
+            for k in (
+                "VLLM_SM70_QWEN38_HYBRID_PLE",
+                "VLLM_PLE_CPU_OFFLOAD",
+                "VLLM_PLE_DISK_OFFLOAD",
+            )
+        )
+        bf16_ple_applied = False
+        if is_q4s and bf16_ple_active and not explicit_ple_offload:
+            os.environ["VLLM_SM70_QWEN38_HYBRID_PLE"] = "0"
+            os.environ["VLLM_PLE_CPU_OFFLOAD"] = "0"
+            os.environ["VLLM_PLE_DISK_OFFLOAD"] = "0"
+            os.environ.setdefault("VLLM_QWEN4EXP_PLE_HOST_GIB", "9.6")
+            if kc is not None and "ple_disk_cascade" not in explicit_kc_keys:
+                kc.ple_disk_cascade = False
+            bf16_ple_applied = True
+
+        prev_disable_mtp = os.environ.get("VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS")
+        injected_opt_out = False
+        if is_q4s and not dfly2_active and not spec_explicit and prev_disable_mtp is None:
+            os.environ["VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS"] = "1"
+            injected_opt_out = True
+        try:
+            report = orig_resolve(engine_args, model_config, *args, **kwargs)
+        finally:
+            if injected_opt_out:
+                os.environ.pop("VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS", None)
+
+        if not getattr(report, "enabled", False) or not is_q4s:
+            return report
+
+        if bf16_ple_applied:
+            report.applied_defaults["q4s_bf16_ple"] = "pinned_host_9.6gib"
+
+        # When Q4S_DFLY2_CKPT is set and user didn't pass --speculative-config, wire K=7 DFly2-KV
+        # automatically (using method="mtp" transport which Q4SDFly2Speculator intercepts with 0 draft KV).
+        if dfly2_active:
+            if not spec_explicit:
+                engine_args.speculative_config = {
+                    "method": "mtp",
+                    "num_speculative_tokens": 7,
+                    "draft_sample_method": "greedy",
+                    "attention_backend": "FLASH_ATTN_V100",
+                }
+                report.applied_defaults["speculative_config"] = "q4s_dfly2_k7"
+            if "decode_context_parallel_size" not in explicit_flags:
+                engine_args.decode_context_parallel_size = 1
+                report.applied_defaults["decode_context_parallel_size"] = 1
+
+        from . import qsa_nvfp4 as _qsa_nvfp4_mod
+
+        log.info(
+            "q4sfuse.profile: v1.6.0 Q4S profile active (ep4=True, nvfp4_kv=%s, bf16_ple=%s, dfly2=%s, spec=%s, preserving v1.6.0 HCX+QPN8)",
+            _qsa_nvfp4_mod.enabled(),
+            bf16_ple_applied,
+            dfly2_active,
+            getattr(engine_args, "speculative_config", None),
+        )
+        return report
+
+    _wrapped_resolve._q4s_profile_wrapped = True  # type: ignore[attr-defined]
+    ap.resolve_sm70_auto_profile = _wrapped_resolve

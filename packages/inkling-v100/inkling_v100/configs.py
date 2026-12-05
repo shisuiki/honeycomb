@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Inkling2 model configs (ported for 1Cat-vLLM v1.5.4 / Volta sm_70)."""
+"""Inkling2 model configs (ported for 1Cat-vLLM v1.5.5b / Volta sm_70)."""
 
 from __future__ import annotations
 
@@ -207,95 +207,6 @@ class Inkling2LoopMMConfig(Inkling2MMConfig):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-
-
-class Inkling2DSparkConfig(PreTrainedConfig):
-    """The DSpark draft of an Inkling2 checkpoint, from its `mtp_config`."""
-
-    model_type = "inkling2_dspark"
-
-    def __init__(
-        self,
-        *,
-        block_size: int = 8,
-        target_layer_ids: list[int] | None = None,
-        vocab_size: int = 200058,
-        padded_vocab_size: int = 201024,
-        unpadded_vocab_size: int | None = None,
-        hidden_size: int = 2304,
-        num_hidden_layers: int = 3,
-        num_attention_heads: int = 24,
-        num_key_value_heads: int = 8,
-        head_dim: int = 128,
-        intermediate_size: int = 9216,
-        max_position_embeddings: int = 1048576,
-        rms_norm_eps: float = 1e-6,
-        rope_theta: float = 1000000.0,
-        local_layer_ids: list[int] | None = None,
-        sliding_window_size: int = 1024,
-        markov_rank: int = 256,
-        markov_head_type: str = "rnn_hidden",
-        final_logit_softcapping: float = 30.0,
-        dflash_config: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        self.padded_vocab_size = padded_vocab_size
-        self.vocab_size = unpadded_vocab_size or vocab_size
-        self.unpadded_vocab_size = self.vocab_size
-        self.hidden_size = hidden_size
-        self.num_hidden_layers = num_hidden_layers
-        self.num_attention_heads = num_attention_heads
-        self.num_key_value_heads = num_key_value_heads
-        self.head_dim = head_dim
-        self.intermediate_size = intermediate_size
-        self.max_position_embeddings = max_position_embeddings
-        self.rms_norm_eps = rms_norm_eps
-        self.rope_theta = rope_theta
-        self.local_layer_ids = list(local_layer_ids if local_layer_ids is not None else [0, 2])
-        self.sliding_window_size = sliding_window_size
-        self.markov_rank = markov_rank
-        self.markov_head_type = markov_head_type
-        self.final_logit_softcapping = final_logit_softcapping
-        self.block_size = block_size
-        self.draft_block_size = block_size
-        self.dspark_block_size = block_size - 1
-        self.sample_from_anchor = False
-        self.is_causal = False
-        self.mask_token_id = 0
-        self.target_layer_ids = list(target_layer_ids or [5, 23, 41, 48])
-        self.eagle_aux_hidden_state_layer_ids = list(self.target_layer_ids)
-        self.dflash_config = dict(
-            dflash_config
-            or {
-                "block_size": block_size,
-                "mask_token_id": 0,
-                "is_causal": False,
-                "sample_from_anchor": False,
-                "target_layer_ids": list(self.target_layer_ids),
-            }
-        )
-        kwargs.setdefault("architectures", ["DFlashInkling2DSparkModel"])
-        kwargs.setdefault("torch_dtype", "float16")
-        super().__init__(tie_word_embeddings=False, **kwargs)
-
-    @classmethod
-    def from_target(cls, config: Inkling2MMConfig) -> Inkling2DSparkConfig:
-        mtp_config = getattr(config, "mtp_config", None)
-        if not mtp_config:
-            raise ValueError("The Inkling2 checkpoint has no mtp_config")
-        text = config.text_config
-        draft = {
-            k: v
-            for k, v in mtp_config.items()
-            if k not in ("torch_dtype", "dtype", "architectures")
-        }
-        return cls(
-            **draft,
-            vocab_size=text.vocab_size,
-            padded_vocab_size=text.padded_vocab_size,
-            final_logit_softcapping=text.final_logit_softcapping or 30.0,
-            torch_dtype="float16",
-        )
 
 
 class Inkling2DFly2Config(PreTrainedConfig):

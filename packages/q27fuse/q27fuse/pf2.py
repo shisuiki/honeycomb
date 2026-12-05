@@ -134,8 +134,13 @@ def apply_arn() -> None:
         self._q27_arn = None
         if self.world_size == 4 and "tp" in (self.unique_name or "") and self.device.type == "cuda":
             _arn_setup(self)
+            from . import dp
+            dp.setup(self)
 
     def all_reduce_gemma_rms_norm(self, input_, residual, weight, epsilon, allow_shard_residual=False):
+        from . import dp
+        if dp.has_pending() and dp.consume_if_pending(input_.data_ptr(), int(input_.shape[0])):
+            return dp.recv_gemma_rmsnorm_res(residual, weight, float(epsilon))
         st = getattr(self, "_q27_arn", None)
         if (st is not None and input_.dim() == 2 and ARN_MIN <= input_.shape[0] <= st["maxm"]
                 and input_.shape[1] == 5120 and input_.dtype == torch.float16
@@ -214,6 +219,9 @@ def apply_arn() -> None:
         return orig_arn(self, input_, residual, weight, epsilon)
 
     def all_reduce(self, input_):
+        from . import dp
+        if dp.has_pending() and input_.dim() == 2 and dp.consume_if_pending(input_.data_ptr(), int(input_.shape[0])):
+            return dp.recv_ar(input_)
         st = getattr(self, "_q27_arn", None)
         if (st is not None and input_.dim() == 2 and AR_MIN <= input_.shape[0] <= min(AR_MAX, st["maxm"])
                 and input_.shape[1] == 5120 and input_.dtype == torch.float16
@@ -299,4 +307,5 @@ def apply() -> None:
 
 def exts():
     """(name, loader) of every extension of this module, for the build script"""
-    return [("arn", arn_ext), ("pf_gemm", gemm_ext)]
+    from . import dp
+    return [("arn", arn_ext), ("dp", dp.dp_ext), ("pf_gemm", gemm_ext)]

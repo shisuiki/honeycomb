@@ -21,7 +21,10 @@
 #include <algorithm>
 #include <vector>
 
+#include "tp4_dp.cuh"
+
 namespace {
+using namespace q27dp;
 constexpr int CHUNK = 576;
 
 __device__ __forceinline__ void mma884(float* d, unsigned a0, unsigned a1, unsigned b0, unsigned b1) {
@@ -121,10 +124,10 @@ struct KP {
 // One CTA: NCOL column tiles (32 * CB columns each) x NROW row groups x WK k-slices. W: prepacked, 32-column tiles
 // [N/32][K/32][576]. X: ROWIN ? row-major [M][K] : fragment order [K/8][R8][8]. Y: EPI 1 fragment order [N/16][R8][8]
 // (N/2 outputs), EPI 0 row-major [M][N]. zero: 0 at run time (an opaque offset for load ordering).
-template <int RB, int CB, int WK, int NCOL, int NROW, int MODE, int ROWIN, int EPI, int MB, int PR = 0, int CG = 0>
+template <int RB, int CB, int WK, int NCOL, int NROW, int MODE, int ROWIN, int EPI, int MB, int PR = 0, int CG = 0, int DP = 0>
 __global__ void __launch_bounds__(KP<RB, CB, WK, NCOL, NROW, MODE, PR>::NTH, MB)
 k_mlp(const uint8_t* __restrict__ W, const __half* __restrict__ X, __half* __restrict__ Y, int M, int N, int K,
-      float epi, int zero) {
+      float epi, int zero, Tp4DpArgs dp, int row0) {
   using P = KP<RB, CB, WK, NCOL, NROW, MODE, PR>;
   static_assert(MODE == 3 || MODE == 4, "MODE 3 or 4");
   static_assert(MODE == 4 || !ROWIN, "row-major input needs the staged path");
@@ -259,7 +262,7 @@ k_mlp(const uint8_t* __restrict__ W, const __half* __restrict__ X, __half* __res
     }
     bar_sync_n(15, NCW * 32);                                     // every ring read is done before red (aliased) is written
   }
-  if (xr == 0x9E3779B9u && zero == 1) Y[0] = __float2half(0.f);  // never true; keeps the forced waits live
+  if (xr == 0x9E3779B9u && zero == 1 && Y != nullptr) Y[0] = __float2half(0.f);  // never true; keeps the forced waits live
   // reduce the WK slices of each warp tile through shared memory (PR: in parallel, same addition order)
   constexpr int SLAB = NCOL * TS;                                  // floats of one k-slice's partials (PR)
   if constexpr (PR) {
@@ -307,11 +310,31 @@ k_mlp(const uint8_t* __restrict__ W, const __half* __restrict__ X, __half* __res
   constexpr int TC = 32 * CB;
   if constexpr (EPI == 0) {
     const int rows = min(M, R8);
-    for (int idx = threadIdx.x; idx < NCOL * rows * (TC / 2); idx += NCW * 32) {
-      const int c = idx / (rows * (TC / 2)), rr = idx % (rows * (TC / 2));
-      const int row = rr / (TC / 2), col = (rr % (TC / 2)) * 2;
-      const float v0 = rv(ridx(c, row, col)), v1 = rv(ridx(c, row, col + 1));
-      *reinterpret_cast<__half2*>(Y + (size_t)row * N + (blockIdx.x * NCOL + c) * TC + col) = __floats2half2_rn(v0 * epi, v1 * epi);
+    if constexpr (DP) {
+      __shared__ int s_slot;
+      if (threadIdx.x == 0) s_slot = (int)(dp_ld_epoch(dp.state) & 1ull);
+      __syncthreads();
+      const int sl = s_slot;
+      for (int idx = threadIdx.x; idx < NCOL * rows * (TC / 8); idx += NCW * 32) {
+        const int c = idx / (rows * (TC / 8)), rr = idx % (rows * (TC / 8));
+        const int row = rr / (TC / 8), col = (rr % (TC / 8)) * 8;
+        uint4 ov;
+        __half2* oh = reinterpret_cast<__half2*>(&ov);
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+          const float v0 = rv(ridx(c, row, col + 2 * p));
+          const float v1 = rv(ridx(c, row, col + 2 * p + 1));
+          oh[p] = __floats2half2_rn(v0 * epi, v1 * epi);
+        }
+        dp_push_u4(dp, sl, (size_t)(row0 + row) * N + (blockIdx.x * NCOL + c) * TC + col, ov);
+      }
+    } else {
+      for (int idx = threadIdx.x; idx < NCOL * rows * (TC / 2); idx += NCW * 32) {
+        const int c = idx / (rows * (TC / 2)), rr = idx % (rows * (TC / 2));
+        const int row = rr / (TC / 2), col = (rr % (TC / 2)) * 2;
+        const float v0 = rv(ridx(c, row, col)), v1 = rv(ridx(c, row, col + 1));
+        *reinterpret_cast<__half2*>(Y + (size_t)row * N + (blockIdx.x * NCOL + c) * TC + col) = __floats2half2_rn(v0 * epi, v1 * epi);
+      }
     }
   } else {
     // silu(gate) * up; physical 32-column block pcb holds gate outputs [16 pcb, 16 pcb + 16) in columns 0..15 and the
@@ -433,10 +456,11 @@ void gemm(const __half* W, const __half* X, __half* C, int Nn, int M, int Kk, fl
               "q27 mlp: cublasGemmEx failed");
 }
 
-template <int RB, int CB, int WK, int NCOL, int NROW, int MODE, int ROWIN, int EPI, int MB, int PR = 0, int CG = 0>
-void launch(const uint8_t* W, const __half* X, __half* Y, int M, int N, int K, float epi, cudaStream_t st) {
+template <int RB, int CB, int WK, int NCOL, int NROW, int MODE, int ROWIN, int EPI, int MB, int PR = 0, int CG = 0, int DP = 0>
+void launch(const uint8_t* W, const __half* X, __half* Y, int M, int N, int K, float epi, cudaStream_t st,
+            Tp4DpArgs dp = {{0, 0, 0, 0}, 0, 0}, int row0 = 0) {
   using P = KP<RB, CB, WK, NCOL, NROW, MODE, PR>;
-  auto fn = k_mlp<RB, CB, WK, NCOL, NROW, MODE, ROWIN, EPI, MB, PR, CG>;
+  auto fn = k_mlp<RB, CB, WK, NCOL, NROW, MODE, ROWIN, EPI, MB, PR, CG, DP>;
   static bool init = false;
   if (!init) {
     // the smallest shared-memory carveout that keeps the occupancy MB (the rest stays L1)
@@ -449,7 +473,7 @@ void launch(const uint8_t* W, const __half* X, __half* Y, int M, int N, int K, f
     init = true;
   }
   const int grid = N / (32 * CB) / NCOL;
-  fn<<<grid, P::NTH, P::SMEM, st>>>(W, X, Y, M, N, K, epi, 0);
+  fn<<<grid, P::NTH, P::SMEM, st>>>(W, X, Y, M, N, K, epi, 0, dp, row0);
 }
 
 // variants per M bucket (ladder/results/w5/confirm5.csv, confirm6.csv; µs per launch in the bench):
@@ -475,19 +499,20 @@ void launch(const uint8_t* W, const __half* X, __half* Y, int M, int N, int K, f
 //   all three bitwise equal to the p14 kernels). 0 = the p14 kernels. (.cg at 9..16 rows lost 2.4% of the C4 step in
 //   the server; .cg at 17..64 rows lost 1-7 us per kernel on one GPU and was not taken further.)
 int MLPV = 7;
-template <int RB, int CB, int WK, int NCOL, int NROW, int MODE, int ROWIN, int EPI, int MB, int CGBIT, int PRBIT>
-void launch_v(const uint8_t* W, const __half* X, __half* Y, int M, int N, int K, float epi, cudaStream_t st, int v) {
+template <int RB, int CB, int WK, int NCOL, int NROW, int MODE, int ROWIN, int EPI, int MB, int CGBIT, int PRBIT, int DP = 0>
+void launch_v(const uint8_t* W, const __half* X, __half* Y, int M, int N, int K, float epi, cudaStream_t st, int v,
+              Tp4DpArgs dp = {{0, 0, 0, 0}, 0, 0}, int row0 = 0) {
   constexpr int PRV = PRBIT ? 1 : 0;
   const bool pr = PRBIT && (v & PRBIT) != 0;
   if constexpr (CGBIT != 0) {
     if (v & CGBIT) {
-      if (pr) launch<RB, CB, WK, NCOL, NROW, MODE, ROWIN, EPI, MB, PRV, 1>(W, X, Y, M, N, K, epi, st);
-      else launch<RB, CB, WK, NCOL, NROW, MODE, ROWIN, EPI, MB, 0, 1>(W, X, Y, M, N, K, epi, st);
+      if (pr) launch<RB, CB, WK, NCOL, NROW, MODE, ROWIN, EPI, MB, PRV, 1, DP>(W, X, Y, M, N, K, epi, st, dp, row0);
+      else launch<RB, CB, WK, NCOL, NROW, MODE, ROWIN, EPI, MB, 0, 1, DP>(W, X, Y, M, N, K, epi, st, dp, row0);
       return;
     }
   }
-  if (pr) launch<RB, CB, WK, NCOL, NROW, MODE, ROWIN, EPI, MB, PRV, 0>(W, X, Y, M, N, K, epi, st);
-  else launch<RB, CB, WK, NCOL, NROW, MODE, ROWIN, EPI, MB, 0, 0>(W, X, Y, M, N, K, epi, st);
+  if (pr) launch<RB, CB, WK, NCOL, NROW, MODE, ROWIN, EPI, MB, PRV, 0, DP>(W, X, Y, M, N, K, epi, st, dp, row0);
+  else launch<RB, CB, WK, NCOL, NROW, MODE, ROWIN, EPI, MB, 0, 0, DP>(W, X, Y, M, N, K, epi, st, dp, row0);
 }
 }  // namespace
 void set_variant(int64_t v) { MLPV = (int)v; }
@@ -624,9 +649,68 @@ torch::Tensor mlp(torch::Tensor x, torch::Tensor wgu, torch::Tensor wd, double e
   return out;
 }
 
+// NVFP4 MLP with DirectPush epilogue on down_proj (1 <= M <= DP_MAX_M = 192, H == 5120):
+// skips writing down_proj output to local HBM and pushes 16-byte uint4s straight into TP4 sentinel mailbox!
+void mlp_dp_chunk(const __half* X, const uint8_t* Wg, const uint8_t* Wd, float eg, float ed,
+                  int M, int H, int I, int row0, const Tp4DpArgs& dp,
+                  const torch::TensorOptions& opts, cudaStream_t st) {
+  const int R8 = M <= 8 ? 8 : M <= 16 ? 16 : M <= 32 ? 32 : M <= 48 ? 48 : 64;
+  auto mid = torch::empty({(long long)I / 8 * R8 * 8}, opts);
+  __half* Mid = reinterpret_cast<__half*>(mid.data_ptr<at::Half>());
+  if (R8 == 8) {
+    launch_v<1, 1, 8, 1, 1, 4, 1, 1, 1, 1, 4, 0>(Wg, X, Mid, M, 2 * I, H, eg, st, MLPV);
+    launch_v<1, 1, 8, 1, 1, 3, 0, 0, 1, 2, 4, 1>(Wd, Mid, nullptr, M, H, I, ed, st, MLPV, dp, row0);
+  } else if (R8 == 16) {
+    launch_v<2, 1, 4, 2, 1, 4, 1, 1, 2, 0, 4, 0>(Wg, X, Mid, M, 2 * I, H, eg, st, MLPV);
+    launch_v<2, 1, 8, 1, 1, 3, 0, 0, 1, 0, 4, 1>(Wd, Mid, nullptr, M, H, I, ed, st, MLPV, dp, row0);
+  } else {
+    auto xf = torch::empty({(long long)H / 8 * R8 * 8}, opts);
+    const int units = H / 8 * R8;
+    k_to_frag<<<(units + 255) / 256, 256, 0, st>>>(
+        reinterpret_cast<const uint4*>(X), reinterpret_cast<uint4*>(xf.data_ptr<at::Half>()), M, H / 8, R8);
+    const __half* XF = reinterpret_cast<const __half*>(xf.data_ptr<at::Half>());
+    if (R8 == 32) {
+      launch<4, 2, 4, 1, 1, 4, 0, 1, 1, 0, 0, 0>(Wg, XF, Mid, M, 2 * I, H, eg, st);
+      launch<4, 1, 4, 2, 1, 4, 0, 0, 2, 0, 0, 1>(Wd, Mid, nullptr, M, H, I, ed, st, dp, row0);
+    } else if (R8 == 48) {
+      launch<6, 1, 2, 2, 1, 4, 0, 1, 3, 0, 0, 0>(Wg, XF, Mid, M, 2 * I, H, eg, st);
+      launch<6, 1, 4, 2, 1, 4, 0, 0, 2, 0, 0, 1>(Wd, Mid, nullptr, M, H, I, ed, st, dp, row0);
+    } else {
+      launch<8, 1, 2, 2, 1, 4, 0, 1, 3, 0, 0, 0>(Wg, XF, Mid, M, 2 * I, H, eg, st);
+      launch<8, 1, 4, 1, 1, 3, 0, 0, 1, 0, 0, 1>(Wd, Mid, nullptr, M, H, I, ed, st, dp, row0);
+    }
+  }
+}
+
+void mlp_dp(torch::Tensor x, torch::Tensor wgu, torch::Tensor wd, double epi_gu, double epi_d, int64_t ir,
+            int64_t p0, int64_t p1, int64_t p2, int64_t p3, int64_t state_ptr, int64_t rank) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kHalf && x.dim() == 2 && x.is_contiguous());
+  const int M = (int)x.size(0), H = (int)x.size(1), I = (int)ir;
+  TORCH_CHECK(M >= 1 && M <= DP_MAX_M && H == DP_H && I % 32 == 0);
+  TORCH_CHECK(wgu.numel() == (long long)(2 * I) / 32 * (H / 32) * CHUNK && wd.numel() == (long long)H / 32 * (I / 32) * CHUNK);
+  const at::cuda::CUDAGuard guard(x.device());
+  cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  Tp4DpArgs dp = {{(uint64_t)p0, (uint64_t)p1, (uint64_t)p2, (uint64_t)p3}, (uint64_t)state_ptr, (int)rank};
+  const uint8_t* Wg = wgu.data_ptr<uint8_t>();
+  const uint8_t* Wd = wd.data_ptr<uint8_t>();
+  const __half* X = reinterpret_cast<const __half*>(x.data_ptr<at::Half>());
+  const float eg = (float)epi_gu, ed = (float)epi_d;
+  if (M <= 64) {
+    mlp_dp_chunk(X, Wg, Wd, eg, ed, M, H, I, 0, dp, x.options(), st);
+  } else {
+    int r0 = 0;
+    for (int c : chunk_plan(M)) {
+      mlp_dp_chunk(X + (size_t)r0 * H, Wg, Wd, eg, ed, c, H, I, r0, dp, x.options(), st);
+      r0 += c;
+    }
+  }
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prepack", &prepack, "NVFP4 checkpoint layout -> q27 MLP kernel layout");
   m.def("mlp", &mlp, "NVFP4 MLP (gate+up, SiLU-and-mul, down): decode kernels up to 64 rows (chunked up to 256), dequant + cuBLAS above");
+  m.def("mlp_dp", &mlp_dp, "NVFP4 MLP with TP4 sentinel DirectPush epilogue on down_proj (M=1..192)");
   m.def("set_variant", &set_variant, "smallrows: kernel variant bits (see MLPV)");
   m.def("get_variant", &get_variant, "smallrows: kernel variant bits");
   m.def("chunk_plan", &chunk_plan, "row chunks the decode kernels take for 65..256 rows");

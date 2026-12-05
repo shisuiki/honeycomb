@@ -46,22 +46,24 @@ def _ext_dir() -> Path:
 
 
 def fp8_dense_path() -> str | None:
-    p = os.environ.get("INKLING_FP8_DENSE_PATH", "").strip()
+    p = os.environ.get("INKLING_FP8_DENSE_PATH", "auto").strip()
     if p == "0" or p.lower() == "none" or not p:
         return None
     return p
 
 
 def fp8_enabled_tiers() -> set[str]:
-    if fp8_dense_path() is None:
+    p = fp8_dense_path()
+    if p is None:
         return set()
-    raw = os.environ.get("INKLING_FP8_TIERS", "attn,lm_head").strip()
+    default_tiers = "attn" if p.lower() == "auto" else "attn,lm_head"
+    raw = os.environ.get("INKLING_FP8_TIERS", default_tiers).strip()
     return {t.strip() for t in raw.split(",") if t.strip()}
 
 
 def get_fp8_safetensors():
     path = fp8_dense_path()
-    if path is None:
+    if path is None or path.lower() == "auto":
         return None
     sf = _FP8_FILE_CACHE.get(path)
     if sf is None:
@@ -170,6 +172,31 @@ def _pick_cfg(m: int, k: int, n_pad: int, is_lm_head: bool) -> int:
     return _CFG_MAP["4x1 wk4 col1 row2 pr"]
 
 
+def _pick_pf2d_cfg(m: int, k: int, c1: int, c2: int, n_pad: int) -> int | None:
+    """Select empirically optimal 2D-tiled single-pass QPN8 HMMA config on V100 (sm_70).
+
+    Measured on V100-SXM2 (1053 MHz):
+      - qkvr_qkv3 (K=2304, N=2176): c0 (64x64, 4 CTAs/SM) wins M=65..448 & 513..2048
+        (1.39x-2.39x vs dq+mm, up to 1.86x vs FP16 cuBLAS); c2 (64x128) wins M=449..512.
+      - wo_ud (K=768, N=2304): c0 wins M=65..448 (1.22x-2.05x vs dq+mm); c2 wins M=449..512;
+        dq+mm wins M > 512.
+    """
+    max_m = _PF2D_MAX_M_LARGE_K if k >= 1536 else _PF2D_MAX_M_SMALL_K
+    if m > max_m:
+        return None
+    align64 = (c1 % 64 == 0) and (c2 % 64 == 0) and (n_pad % 64 == 0)
+    if not align64:
+        return None
+    align128 = (c1 % 128 == 0) and (c2 % 128 == 0) and (n_pad % 128 == 0)
+    if 449 <= m <= 512 and align128:
+        return 2  # 64x128_w2x2_r4c2
+    return 0  # 64x64_w2x2_r4c1 (high SM occupancy & wave balance)
+
+
+_PF2D_MAX_M_LARGE_K = int(os.environ.get("INKLING_FP8_PF2D_MAX_M", "2048"))
+_PF2D_MAX_M_SMALL_K = int(os.environ.get("INKLING_FP8_PF2D_MAX_M_SMALL_K", "512"))
+
+
 def fp8_qpn8_linear(
     x: torch.Tensor,
     codes: torch.Tensor,  # [K, N_pad] uint8
@@ -199,17 +226,22 @@ def fp8_qpn8_linear(
         ext.fp8_dense_linear(out, x_c, codes.view(-1), s16, s32, n_pad, cfg)
         return out
 
-    # For LM head (all M), qkvr (M<=128), and wo_ud (K<=1024, M<=256), 64-row col1 chunks
-    # beat dequant+cuBLAS (no intermediate HBM write+read of FP16 weights!).
-    if is_lm_head or m <= 128 or (k <= 1024 and m <= 256):
+    if is_lm_head:
         for b0 in range(0, m, 64):
             b1 = min(b0 + 64, m)
             xb = x_c[b0:b1]
-            cfg = _pick_cfg(b1 - b0, k, n_pad, is_lm_head)
+            cfg = _pick_cfg(b1 - b0, k, n_pad, is_lm_head=True)
             ext.fp8_dense_linear(out[b0:b1], xb, codes.view(-1), s16, s32, n_pad, cfg)
         return out
 
-    # Large prefill (M > 64 qkvr, M > 128 wo_ud): exact QPN8 -> FP16 into shared 9.6 MiB workspace + cuBLAS!
+    # Short/medium prefill (FP16 out): single-pass 2D-tiled QPN8 HMMA with zero DRAM dequant.
+    if out_dtype == torch.float16:
+        pf_cfg = _pick_pf2d_cfg(m, k, n_pad, n_pad, n_pad)
+        if pf_cfg is not None:
+            ext.fp8_dense_prefill2d(out, x_c, codes.view(-1), s16, n_pad, pf_cfg)
+            return out
+
+    # Large prefill (M > 512): exact QPN8 -> FP16 into shared 9.6 MiB workspace + cuBLAS.
     ws = preallocate_fp8_dequant_ws(x_c.device, k * n_pad)
     w_kn = ws[: k * n_pad].view(k, n_pad)
     sm70_ops.fp8_qpn8_dequantize_sm70_out(w_kn, codes, s16.view(1, -1))
@@ -218,4 +250,47 @@ def fp8_qpn8_linear(
         torch.mm(x_c, w_use, out_dtype=torch.float32, out=out)
     else:
         torch.mm(x_c, w_use, out=out)
+    return out
+
+
+def fp8_qpn8_linear_qkv3(
+    x_q: torch.Tensor,
+    x_k: torch.Tensor,
+    x_v: torch.Tensor,
+    codes: torch.Tensor,  # [K, n_all_pad] uint8
+    s16: torch.Tensor,  # [n_all_pad] fp16
+    s32: torch.Tensor,  # [n_all_pad] fp32
+    c1: int,  # nq_pad
+    c2: int,  # nq_pad + nk
+    n_out: int,  # n_all_pad
+) -> torch.Tensor:
+    """Single-launch fused 3-input Q/K/V QPN8 FP8 W8A16 linear (decode M<=64 + 2D-tiled M=65..512)."""
+    xq = x_q if x_q.is_contiguous() else x_q.contiguous()
+    xk = x_k if x_k.is_contiguous() else x_k.contiguous()
+    xv = x_v if x_v.is_contiguous() else x_v.contiguous()
+    m, k = xq.shape
+    n_pad = s16.numel()
+    out = torch.empty((m, n_out), dtype=torch.float16, device=xq.device)
+    if m == 0:
+        return out
+    ext = load_fp8_dense_ext()
+    if m <= 64:
+        cfg = _pick_cfg(m, k, n_pad, is_lm_head=False)
+        ext.fp8_dense_linear_qkv3(out, xq, xk, xv, codes.view(-1), s16, s32, int(c1), int(c2), n_pad, cfg)
+        return out
+    pf_cfg = _pick_pf2d_cfg(m, k, int(c1), int(c2), n_pad)
+    if pf_cfg is not None:
+        ext.fp8_dense_prefill2d_qkv3(
+            out, xq, xk, xv, codes.view(-1), s16, int(c1), int(c2), n_pad, pf_cfg
+        )
+        return out
+    # Large prefill fallback (M > 512): dequant once into workspace + 3 cuBLAS GEMMs!
+    from vllm import _sm70_ops as sm70_ops
+
+    ws = preallocate_fp8_dequant_ws(xq.device, k * n_pad)
+    w_kn = ws[: k * n_pad].view(k, n_pad)
+    sm70_ops.fp8_qpn8_dequantize_sm70_out(w_kn, codes, s16.view(1, -1))
+    torch.mm(xq, w_kn[:, :c1], out=out[:, :c1])
+    torch.mm(xk, w_kn[:, c1:c2], out=out[:, c1:c2])
+    torch.mm(xv, w_kn[:, c2:n_out], out=out[:, c2:n_out])
     return out

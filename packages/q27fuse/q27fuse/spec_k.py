@@ -1,28 +1,17 @@
-"""q27fuse.spec_k - MTP with a draft length chosen per engine step from the batch size.
+"""q27fuse.spec_k - Batch-adaptive speculative draft length K(C) for DFly2-KV on Qwen3.8-27B.
 
 Q27_SPEC_K="K1@n1,K2@n2,...": from n_i requests per step up, draft K_i tokens (the entry with the largest n_i not above
-the step's request count; below the first n_i the server's own K). E.g. "4@1,3@2,1@16,0@33". The server must start with
+the step's request count; below the first n_i the server's own K). E.g. "5@1,3@4,2@17". The server must start with
 num_speculative_tokens >= every K_i (larger K_i are clamped to it). K_i = 0 is a draft-free step: plain decoding of one
-token per request, and the drafter does not run at all. The MTP layer's KV then has no entries for those positions, so
-drafts made after the batch shrinks back below the K = 0 threshold attend over stale slots and are accepted less often;
-outputs are unaffected (the verify is exact). The older form "k:n" means "K@1,k@n" with the server's K. A single entry "K@1" keeps K everywhere but
-still adds the FULL graphs below, which 1Cat captures only up to 16 requests.
+token per request.
 
-The verify step then checks k + 1 positions per request. Both sides decide from the same quantity, the number of
-requests in the step being executed, so no message is needed between the scheduler and the workers:
-  - scheduler (AsyncScheduler._update_after_schedule): the placeholders it adds for the next step's spec tokens are k
-    long;
-  - drafter (EagleSpeculator.propose / multi_step_decode): after the first draft pass it runs k - 1 decode passes
-    (1Cat's per-step FULL graphs; its single K-1-step graph only when k = K), and reports k through
-    next_num_draft_tokens (the column count the runner hands back); the draft buffers keep K columns, of which
-    k..K-1 are stale and never scheduled;
-  - CUDA graphs (CudaGraphManager._init_candidates): the target verifier and the drafter's first pass get FULL
-    uniform-decode graphs for k + 1 tokens per request (1 for K = 0) over the request counts that use k (1, 2, 3, 4, 6, 8, every 8th
-    and the range end; 1Cat rounds the verifier's capture sizes to multiples of K + 1 and stops at 16 requests); the
-    drafter's single-token decode passes get FULL graphs up to the server's request limit.
-Model Runner V2 already handles per-request verify lengths (greedy verify, rejection sampler, GDN replay commit), so a
-shorter uniform verify is an ordinary batch shape. Outputs are unchanged under greedy decoding: only how many tokens are
-proposed per step changes."""
+The verify step checks k + 1 positions per request. Both scheduler and workers derive k from the active request count:
+  - scheduler (AsyncScheduler._update_after_schedule): sets placeholder count to k;
+  - drafter (Q27DFly2Speculator): runs only k Stage C slots inside per-(B_pad, k) FULL CUDA graphs and reports k via
+    next_num_draft_tokens();
+  - CUDA graphs (CudaGraphManager._init_candidates): captures FULL uniform-decode graphs of k + 1 tokens per request
+    over the request counts that use k.
+Target verification remains exact across every k."""
 import logging
 import os
 
@@ -79,10 +68,9 @@ def apply():
     if cfg is None:
         return
     _patch_scheduler(cfg)
-    _patch_speculator(cfg)
     _patch_graphs(cfg)
     _patch_greedy()
-    log.warning("q27fuse: MTP draft length by requests per step %s (Q27_SPEC_K)",
+    log.warning("q27fuse: adaptive draft length by requests per step %s (Q27_SPEC_K)",
                 ", ".join(f"{'K' if k == -1 else k} from {n}" for n, k in cfg))
 
 
@@ -102,67 +90,6 @@ def _patch_scheduler(cfg):
 
     AsyncScheduler._update_after_schedule = _update_after_schedule
     AsyncScheduler._q27_spec_k = True
-
-
-def _patch_speculator(cfg):
-    from vllm.v1.worker.gpu.spec_decode.eagle import speculator as S
-    E = S.EagleSpeculator
-    if getattr(E, "_q27_spec_k", False):
-        return
-    import inspect
-    orig_propose = E.propose
-    orig_msd = E.multi_step_decode
-    msd_has_active = "active_spec_steps" in inspect.signature(orig_msd).parameters
-
-    def propose(self, input_batch, *args, **kwargs):
-        k = k_for(input_batch.num_reqs, self.num_speculative_steps, cfg)
-        self._q27_k = k
-        if k == 0 and not kwargs.get("dummy_run") and not kwargs.get("is_profile"):
-            # draft-free step: the runner takes next_num_draft_tokens() = 0 columns, so the stale buffer is never
-            # scheduled; the MTP layer's KV gets no entries for this step's positions
-            return self.draft_tokens[: input_batch.num_reqs]
-        return orig_propose(self, input_batch, *args, **kwargs)
-
-    def multi_step_decode(self, num_reqs, skip_attn, batch_desc, num_tokens_across_dp, active_spec_steps=None):
-        """1Cat's per-step loop (EagleSpeculator.multi_step_decode without the single K-1-step graph) for k - 1 passes
-        (none for k = 0 or 1). num_speculative_steps stays K: the draft buffers and update_eagle_draft_inputs are laid out
-        for K."""
-        k = getattr(self, "_q27_k", self.num_speculative_steps)
-        if active_spec_steps is not None:
-            k = min(k, int(active_spec_steps))
-        if k >= self.num_speculative_steps:
-            if msd_has_active:
-                return orig_msd(self, num_reqs, skip_attn, batch_desc, num_tokens_across_dp,
-                                active_spec_steps=active_spec_steps)
-            return orig_msd(self, num_reqs, skip_attn, batch_desc, num_tokens_across_dp)
-        positions = self.input_buffers.positions[:num_reqs]
-        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
-        idx_mapping = self.idx_mapping[:num_reqs]
-        for step in range(1, k):
-            attn_metadata = None
-            slot_mappings_by_layer = None
-            if not skip_attn:
-                slot_mappings = self.block_tables.compute_slot_mappings(
-                    idx_mapping, query_start_loc, positions, batch_desc.num_tokens)
-                slot_mappings_by_layer = S.build_slot_mappings_by_layer(slot_mappings, self.kv_cache_config)
-                attn_metadata = self._build_draft_attn_metadata(
-                    num_reqs=num_reqs, num_reqs_padded=batch_desc.num_reqs or num_reqs,
-                    num_tokens_padded=batch_desc.num_tokens)
-            self.current_draft_step.fill_(step)
-            if batch_desc.cg_mode == S.CUDAGraphMode.FULL:
-                self.decode_cudagraph_manager.run_fullgraph(batch_desc)
-            else:
-                self.generate_draft(num_reqs, batch_desc.num_tokens, attn_metadata, slot_mappings_by_layer,
-                                    num_tokens_across_dp=num_tokens_across_dp,
-                                    cudagraph_runtime_mode=batch_desc.cg_mode)
-
-    def next_num_draft_tokens(self):
-        return getattr(self, "_q27_k", self.num_speculative_steps)
-
-    E.propose = propose
-    E.multi_step_decode = multi_step_decode
-    E.next_num_draft_tokens = next_num_draft_tokens
-    E._q27_spec_k = True
 
 
 def _patch_greedy():
@@ -224,36 +151,26 @@ def _patch_graphs(cfg):
         return len(new)
 
     def _init_candidates(self):
-        """Target verifier and drafter first pass (decode_query_len = K + 1): FULL graphs of k + 1 tokens per request for
-        the request counts that use k. 1Cat rounds the verifier's capture sizes up to multiples of K + 1 (24 -> 25,
-        48 -> 50) and stops at 16 requests, so without these an 8-request 3-token verify ran PIECEWISE (3x the step).
-        Drafter decode passes (decode_query_len = 1): FULL graphs up to the server's request limit."""
+        """Target verifier (decode_query_len = K + 1): FULL graphs of k + 1 tokens per request for
+        the request counts that use k."""
         sc = self.vllm_config.speculative_config
-        mtp = sc is not None and sc.method == "mtp"
-        K = sc.num_speculative_tokens if mtp else 0
-        rng = ranges(cfg, K, self.max_num_reqs) if mtp else []
-        verifier = mtp and self.decode_query_len == K + 1
+        is_spec = sc is not None and sc.method == "mtp"
+        K = sc.num_speculative_tokens if is_spec else 0
+        rng = ranges(cfg, K, self.max_num_reqs) if is_spec else []
+        verifier = is_spec and isinstance(self, CU.ModelCudaGraphManager) and self.decode_query_len == K + 1
         if verifier:
             for k, _, _ in rng:
                 if 1 < k + 1 < self.decode_query_len and (k + 1) not in self.decode_query_lens:
                     self.decode_query_lens = (*self.decode_query_lens, k + 1)
         orig(self)
         mode = self.cudagraph_mode.decode_mode() if self.cudagraph_mode else None
-        if not (mtp and mode == CUDAGraphMode.FULL and self.cudagraph_mode.separate_routine() and self._candidates):
+        if not (verifier and mode == CUDAGraphMode.FULL and self.cudagraph_mode.separate_routine() and self._candidates):
             return
-        if verifier:
-            for k, lo, hi in rng:
-                if k == 0 and type(self).__name__ == "PrefillEagleCudaGraphManager":
-                    continue                                    # the drafter does not run on draft-free steps
-                n = add(self, mode, k + 1, capture_counts(lo, hi))   # k = 0: 1-token (draft-free) target steps
-                if n:
-                    log.warning("q27fuse: %s adds %d FULL %d-token decode graphs (%d..%d requests)",
-                                type(self).__name__, n, k + 1, lo, hi)
-        elif self.decode_query_len == 1:
-            n = add(self, mode, 1, capture_counts(1, self.max_num_reqs))
+        for k, lo, hi in rng:
+            n = add(self, mode, k + 1, capture_counts(lo, hi))   # k = 0: 1-token (draft-free) target steps
             if n:
-                log.warning("q27fuse: %s adds %d FULL draft decode graphs (up to %d requests)",
-                            type(self).__name__, n, self.max_num_reqs)
+                log.warning("q27fuse: %s adds %d FULL %d-token decode graphs (%d..%d requests)",
+                            type(self).__name__, n, k + 1, lo, hi)
 
     CU.CudaGraphManager._init_candidates = _init_candidates
     CU.CudaGraphManager._q27_spec_k = True

@@ -482,6 +482,251 @@ k_mxfp8_moe(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const 
   }
 }
 
+// ============================================================================
+// #1690-style BM=64 Flat M-Tile Exact QPN8 MXFP8 MoE Prefill (zero-sync, zero SMEM epilogue)
+// Eliminates per-expert serial straggler loops & WK K-split SMEM reductions on prefill.
+// ============================================================================
+
+template <int BM>
+__global__ void pf_build_mtiles_kernel(const int32_t* __restrict__ goff, int num_groups,
+                                       int32_t* __restrict__ tile_grp, int32_t* __restrict__ tile_base,
+                                       int32_t* __restrict__ tile_cnt) {
+  const int g = blockIdx.x * blockDim.x + threadIdx.x;
+  if (g >= num_groups) return;
+  const int cnt = goff[g + 1] - goff[g];
+  if (cnt <= 0) return;
+  const int nt = (cnt + BM - 1) / BM;
+  const int off = atomicAdd(tile_cnt, nt);
+  for (int i = 0; i < nt; ++i) {
+    tile_grp[off + i] = g;
+    tile_base[off + i] = i * BM;
+  }
+}
+
+struct PfMtileScratch {
+  int32_t* cnt = nullptr;
+  int32_t* grp = nullptr;
+  int32_t* base = nullptr;
+  int cap = 0;
+};
+
+PfMtileScratch g_pf_scratch[MAX_DEVS] = {};
+
+PfMtileScratch& ensure_pf_scratch(int dev, int min_cap) {
+  PfMtileScratch& sc = g_pf_scratch[dev];
+  if (sc.cap >= min_cap && sc.cnt != nullptr) return sc;
+  const int new_cap = std::max(4096, min_cap);
+  if (sc.cnt) cudaFree(sc.cnt);
+  if (sc.grp) cudaFree(sc.grp);
+  if (sc.base) cudaFree(sc.base);
+  TORCH_CHECK(cudaMalloc(&sc.cnt, sizeof(int32_t)) == cudaSuccess);
+  TORCH_CHECK(cudaMalloc(&sc.grp, (size_t)new_cap * sizeof(int32_t)) == cudaSuccess);
+  TORCH_CHECK(cudaMalloc(&sc.base, (size_t)new_cap * sizeof(int32_t)) == cudaSuccess);
+  sc.cap = new_cap;
+  return sc;
+}
+
+template <int WM, int WN, int BK, int GATED, int DIRECT_IN, int MB_LB>
+__global__ void __launch_bounds__(32 * WM * WN, MB_LB)
+k_mxfp8_pf_mtile(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const float* __restrict__ g_scale,
+                 const __half* __restrict__ X, const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
+                 const int32_t* __restrict__ goff, const float* __restrict__ weights, __half* __restrict__ Y,
+                 const int32_t* __restrict__ tile_grp, const int32_t* __restrict__ tile_base,
+                 const int32_t* __restrict__ tile_cnt, int N_out, int K, int topk, float gate_cap, float up_cap) {
+  constexpr int MB = 4;
+  constexpr int BM_W = MB * 8;        // 32 rows per M-warp
+  constexpr int BM = WM * BM_W;       // 64 rows per CTA
+  constexpr int CB = GATED ? 2 : 1;
+  constexpr int THREADS = 32 * WM * WN;
+  constexpr int AS_STRIDE = BK + 8;
+  constexpr int VECS_PER_ROW = BK / 8;
+  constexpr int TOTAL_VECS = BM * VECS_PER_ROW;
+  constexpr int VECS_PER_TH = TOTAL_VECS / THREADS;
+  static_assert(TOTAL_VECS % THREADS == 0 && BK % 32 == 0, "BK/THREADS alignment");
+  constexpr int CHUNKS_PER_BK = BK / 32;
+
+  const int t_idx = blockIdx.y;
+  if (t_idx >= *tile_cnt) return;
+  const int grp = tile_grp[t_idx];
+  const int base = tile_base[t_idx];
+  const int beg = goff[grp];
+  const int rows = min(BM, goff[grp + 1] - beg - base);
+  if (rows <= 0) return;
+  const int expert = gids[grp];
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const int wm = wid / WN;
+  const int wn = wid % WN;
+
+  const int NT_OUT = N_out >> 5;
+  const int NT_TOTAL = GATED ? (2 * NT_OUT) : NT_OUT;
+  const int NC = K >> 5;
+  const int tile_n = blockIdx.x * WN + wn;
+  const bool valid_n = (tile_n < NT_OUT);
+  const int safe_tn = valid_n ? tile_n : 0;
+  const int m_off = wm * BM_W;
+
+  __shared__ __align__(16) __half As[2][BM][AS_STRIDE];
+  __shared__ const __half* xrows[BM];
+  __shared__ int sh_slot[BM];
+  __shared__ float sh_gamma[GATED ? BM : 1];
+
+  if (tid < BM) {
+    if (tid < rows) {
+      const int sl = perm[beg + base + tid];
+      sh_slot[tid] = sl;
+      xrows[tid] = X + (size_t)(DIRECT_IN ? sl : (sl / topk)) * K;
+      if constexpr (GATED) sh_gamma[tid] = weights[sl];
+    } else {
+      sh_slot[tid] = 0;
+      xrows[tid] = nullptr;
+      if constexpr (GATED) sh_gamma[tid] = 0.0f;
+    }
+  }
+  __syncthreads();
+
+  const int rin = (lane & 3) + 4 * (lane >> 4);
+  const uint8_t* wp0 = W + ((size_t)expert * NT_TOTAL + safe_tn) * NC * CH8 + lane * 16;
+  const uint8_t* sp0 = S + ((size_t)expert * NT_TOTAL + safe_tn) * NC * 32 + lane;
+  const size_t cbs_w = (size_t)NT_OUT * NC * CH8;
+  const size_t cbs_s = (size_t)NT_OUT * NC * 32;
+
+  float acc[MB][CB][8];
+#pragma unroll
+  for (int rb = 0; rb < MB; ++rb)
+#pragma unroll
+    for (int cb = 0; cb < CB; ++cb)
+#pragma unroll
+      for (int e_i = 0; e_i < 8; ++e_i) acc[rb][cb][e_i] = 0.0f;
+
+  auto load_a_regs = [&](uint4 (&regs)[VECS_PER_TH], int k0) {
+#pragma unroll
+    for (int v = 0; v < VECS_PER_TH; ++v) {
+      const int idx = tid + v * THREADS;
+      const int r = idx / VECS_PER_ROW;
+      const int c = (idx % VECS_PER_ROW) * 8;
+      const __half* xp = xrows[r];
+      regs[v] = xp ? __ldg(reinterpret_cast<const uint4*>(xp + k0 + c)) : make_uint4(0, 0, 0, 0);
+    }
+  };
+
+  auto store_a_smem = [&](int buf, const uint4 (&regs)[VECS_PER_TH]) {
+#pragma unroll
+    for (int v = 0; v < VECS_PER_TH; ++v) {
+      const int idx = tid + v * THREADS;
+      const int r = idx / VECS_PER_ROW;
+      const int c = (idx % VECS_PER_ROW) * 8;
+      *reinterpret_cast<uint4*>(&As[buf][r][c]) = regs[v];
+    }
+  };
+
+  const int n_bk = K / BK;
+  uint4 a_pf[VECS_PER_TH];
+  load_a_regs(a_pf, 0);
+  store_a_smem(0, a_pf);
+  __syncthreads();
+
+  for (int bk = 0; bk < n_bk; ++bk) {
+    const int cur = bk & 1;
+    const int nxt = cur ^ 1;
+    if (bk + 1 < n_bk) load_a_regs(a_pf, (bk + 1) * BK);
+
+#pragma unroll
+    for (int c = 0; c < CHUNKS_PER_BK; ++c) {
+      const int ch = bk * CHUNKS_PER_BK + c;
+      uint4 w[CB][2];
+      unsigned sv[CB];
+      const uint8_t* pw = wp0 + (size_t)ch * CH8;
+      const uint8_t* ps = sp0 + (size_t)ch * 32;
+#pragma unroll
+      for (int cb = 0; cb < CB; ++cb) {
+        w[cb][0] = ldg16na(pw + cb * cbs_w);
+        w[cb][1] = ldg16na(pw + cb * cbs_w + 512);
+        sv[cb] = lds1<0>(ps + cb * cbs_s);
+      }
+      auto aget = [&](int jj, int rb) {
+        return *reinterpret_cast<const uint4*>(&As[cur][m_off + rb * 8 + rin][c * 32 + jj * 8]);
+      };
+      chunk8_mxfp8<MB, CB>(w, sv, aget, acc);
+    }
+
+    if (bk + 1 < n_bk) {
+      store_a_smem(nxt, a_pf);
+      __syncthreads();
+    }
+  }
+
+  if (!valid_n) return;
+
+  const float gs = g_scale[expert];
+  const int q = (lane >> 2) & 3;
+  const int r_lo0 = (lane & 1) + ((lane >> 4) & 1) * 4;
+  const int c_base0 = tile_n * 32 + q * 8 + (lane & 2);
+  const int c_base4 = c_base0 + 4;
+
+#pragma unroll
+  for (int rb = 0; rb < MB; ++rb) {
+    const int r_lo = m_off + rb * 8 + r_lo0;
+    const int r_hi = r_lo + 2;
+    if (r_lo < rows) {
+      const int sl = sh_slot[r_lo];
+      if constexpr (GATED) {
+        const float gm = sh_gamma[r_lo];
+        const float v0 = softcap_situ(acc[rb][0][0] * gs, acc[rb][1][0] * gs, gm, gate_cap, up_cap);
+        const float v1 = softcap_situ(acc[rb][0][1] * gs, acc[rb][1][1] * gs, gm, gate_cap, up_cap);
+        const float v4 = softcap_situ(acc[rb][0][4] * gs, acc[rb][1][4] * gs, gm, gate_cap, up_cap);
+        const float v5 = softcap_situ(acc[rb][0][5] * gs, acc[rb][1][5] * gs, gm, gate_cap, up_cap);
+        *reinterpret_cast<__half2*>(Y + (size_t)sl * N_out + c_base0) = __floats2half2_rn(v0, v1);
+        *reinterpret_cast<__half2*>(Y + (size_t)sl * N_out + c_base4) = __floats2half2_rn(v4, v5);
+      } else {
+        *reinterpret_cast<__half2*>(Y + (size_t)sl * N_out + c_base0) =
+            __floats2half2_rn(acc[rb][0][0] * gs, acc[rb][0][1] * gs);
+        *reinterpret_cast<__half2*>(Y + (size_t)sl * N_out + c_base4) =
+            __floats2half2_rn(acc[rb][0][4] * gs, acc[rb][0][5] * gs);
+      }
+    }
+    if (r_hi < rows) {
+      const int sl = sh_slot[r_hi];
+      if constexpr (GATED) {
+        const float gm = sh_gamma[r_hi];
+        const float v2 = softcap_situ(acc[rb][0][2] * gs, acc[rb][1][2] * gs, gm, gate_cap, up_cap);
+        const float v3 = softcap_situ(acc[rb][0][3] * gs, acc[rb][1][3] * gs, gm, gate_cap, up_cap);
+        const float v6 = softcap_situ(acc[rb][0][6] * gs, acc[rb][1][6] * gs, gm, gate_cap, up_cap);
+        const float v7 = softcap_situ(acc[rb][0][7] * gs, acc[rb][1][7] * gs, gm, gate_cap, up_cap);
+        *reinterpret_cast<__half2*>(Y + (size_t)sl * N_out + c_base0) = __floats2half2_rn(v2, v3);
+        *reinterpret_cast<__half2*>(Y + (size_t)sl * N_out + c_base4) = __floats2half2_rn(v6, v7);
+      } else {
+        *reinterpret_cast<__half2*>(Y + (size_t)sl * N_out + c_base0) =
+            __floats2half2_rn(acc[rb][0][2] * gs, acc[rb][0][3] * gs);
+        *reinterpret_cast<__half2*>(Y + (size_t)sl * N_out + c_base4) =
+            __floats2half2_rn(acc[rb][0][6] * gs, acc[rb][0][7] * gs);
+      }
+    }
+  }
+}
+
+template <int WM, int WN, int BK, int GATED, int DIRECT_IN, int MB_LB>
+void launch_pf_mtile(const uint8_t* W, const uint8_t* S, const float* g_scale, const __half* X,
+                     const int32_t* perm, const int32_t* gids, const int32_t* goff, const float* weights,
+                     __half* Y, int N_out, int K, int topk, float gate_cap, float up_cap, int max_groups,
+                     int total_slots, int dev, cudaStream_t st) {
+  constexpr int BM = WM * 32;
+  TORCH_CHECK(K % BK == 0, "pf_mtile requires K % ", BK, " == 0, got K=", K);
+  const int max_tiles = max_groups + total_slots / BM;
+  PfMtileScratch& sc = ensure_pf_scratch(dev, max_tiles);
+  TORCH_CHECK(cudaMemsetAsync(sc.cnt, 0, sizeof(int32_t), st) == cudaSuccess);
+  const int build_blocks = (max_groups + 63) / 64;
+  pf_build_mtiles_kernel<BM><<<build_blocks, 64, 0, st>>>(goff, max_groups, sc.grp, sc.base, sc.cnt);
+  const int n_tiles = N_out / 32;
+  const int grid_x = (n_tiles + WN - 1) / WN;
+  const int grid_y = std::min(max_tiles, 65535);
+  dim3 grid(grid_x, grid_y, 1);
+  k_mxfp8_pf_mtile<WM, WN, BK, GATED, DIRECT_IN, MB_LB><<<grid, 32 * WM * WN, 0, st>>>(
+      W, S, g_scale, X, perm, gids, goff, weights, Y, sc.grp, sc.base, sc.cnt, N_out, K, topk, gate_cap, up_cap);
+}
+
 // Per-device kernel attribute setup (called once outside CUDA graph capture).
 template <class Fn>
 void configure_smem(Fn fn, int nth, int smem) {
@@ -584,22 +829,21 @@ void ensure_device_init(int dev) {
   for (int i = 0; i < NW2; i++) W2_CFGS[i].init();
   W13_WIDE_CFG.init();
   W2_WIDE_CFG.init();
+  ensure_pf_scratch(dev, 4096);
   g_dev_inited[dev] = true;
 }
 
-int pick_default_w13_cfg(int num_tokens) {
-  if (num_tokens <= 48) return 0;   // r8 wk6 col1
-  if (num_tokens <= 192) return 2;  // r16 wk4 col1
-  if (num_tokens <= 384) return 3;  // r32 wk4 col1
-  return 4;                         // r48 wk4 col1 row2
+int pick_default_w13_cfg(int num_tokens, int K) {
+  if (num_tokens <= 48) return 0;                    // r8 wk6 col1
+  if (num_tokens >= 512 && (K % 64 == 0)) return 5;  // #1690 BM=64 flat M-tile pf64x64 (1.20-1.35x vs r48)
+  return 3;                                          // r32 wk4 col1 (beats r16/r48 across T=64..384)
 }
 
-int pick_default_w2_cfg(int num_tokens, int N_out) {
-  if (num_tokens <= 48) return 0;   // r8 wk6 col1
-  if (N_out % 64 != 0) return 5;    // r16 wk4 col1 fallback
-  if (num_tokens <= 192) return 2;  // r16 wk4 col2
-  if (num_tokens <= 384) return 3;  // r32 wk4 col2
-  return 4;                         // r48 wk4 col2
+int pick_default_w2_cfg(int num_tokens, int N_out, int K) {
+  if (num_tokens <= 48) return 0;                    // r8 wk6 col1
+  if (num_tokens >= 256 && (K % 64 == 0)) return 6;  // #1690 BM=64 flat M-tile pf64x64 (1.10-1.30x vs r32/r48)
+  if (N_out % 64 != 0) return 5;                     // r16 wk4 col1 fallback
+  return 3;                                          // r32 wk4 col2 (beats r16/r48 across T=64..255)
 }
 
 }  // namespace
@@ -641,24 +885,49 @@ void mxfp8_moe_w13_situ(torch::Tensor x, torch::Tensor w13_qpn, torch::Tensor s1
               "routing tensor shapes mismatch");
 
   const at::cuda::CUDAGuard guard(x.device());
-  ensure_device_init(x.device().index());
+  const int dev = x.device().index();
+  ensure_device_init(dev);
 
   const int ng = (max_groups > 0) ? std::min((int)max_groups, S) : std::min(S, E);
   const cudaStream_t st = at::cuda::getCurrentCUDAStream();
 
-  const MoeCfg* chosen = nullptr;
-  if (wide_scale) {
-    chosen = &W13_WIDE_CFG;
-  } else {
-    const int idx = (cfg < 0) ? pick_default_w13_cfg(num_tokens) : (int)cfg;
+  if (!wide_scale) {
+    const int idx = (cfg < 0) ? pick_default_w13_cfg(num_tokens, K) : (int)cfg;
+    if (idx == 5) {
+      launch_pf_mtile<2, 2, 64, 1, 0, 2>(
+          w13_qpn.data_ptr<uint8_t>(), s13_qpn.data_ptr<uint8_t>(), g13_scale.data_ptr<float>(),
+          reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), perm.data_ptr<int32_t>(),
+          gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), weights.data_ptr<float>(),
+          reinterpret_cast<__half*>(out.data_ptr<at::Half>()), I, K, (int)topk, (float)gate_cap,
+          (float)up_cap, ng, S, dev, st);
+      TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+      return;
+    }
+    if (idx == 6) {
+      launch_pf_mtile<2, 4, 64, 1, 0, 1>(
+          w13_qpn.data_ptr<uint8_t>(), s13_qpn.data_ptr<uint8_t>(), g13_scale.data_ptr<float>(),
+          reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), perm.data_ptr<int32_t>(),
+          gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), weights.data_ptr<float>(),
+          reinterpret_cast<__half*>(out.data_ptr<at::Half>()), I, K, (int)topk, (float)gate_cap,
+          (float)up_cap, ng, S, dev, st);
+      TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+      return;
+    }
     TORCH_CHECK(idx >= 0 && idx < NW13, "invalid w13 cfg: ", idx);
-    chosen = &W13_CFGS[idx];
+    W13_CFGS[idx].launch(w13_qpn.data_ptr<uint8_t>(), s13_qpn.data_ptr<uint8_t>(), g13_scale.data_ptr<float>(),
+                         reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), perm.data_ptr<int32_t>(),
+                         gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), weights.data_ptr<float>(),
+                         reinterpret_cast<__half*>(out.data_ptr<at::Half>()), I, K, (int)topk, (float)gate_cap,
+                         (float)up_cap, ng, st);
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+    return;
   }
-  chosen->launch(w13_qpn.data_ptr<uint8_t>(), s13_qpn.data_ptr<uint8_t>(), g13_scale.data_ptr<float>(),
-                 reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), perm.data_ptr<int32_t>(),
-                 gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), weights.data_ptr<float>(),
-                 reinterpret_cast<__half*>(out.data_ptr<at::Half>()), I, K, (int)topk, (float)gate_cap,
-                 (float)up_cap, ng, st);
+
+  W13_WIDE_CFG.launch(w13_qpn.data_ptr<uint8_t>(), s13_qpn.data_ptr<uint8_t>(), g13_scale.data_ptr<float>(),
+                      reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), perm.data_ptr<int32_t>(),
+                      gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), weights.data_ptr<float>(),
+                      reinterpret_cast<__half*>(out.data_ptr<at::Half>()), I, K, (int)topk, (float)gate_cap,
+                      (float)up_cap, ng, st);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 
@@ -689,24 +958,46 @@ void mxfp8_moe_w2(torch::Tensor x, torch::Tensor w2_qpn, torch::Tensor s2_qpn, t
   TORCH_CHECK(perm.size(0) == S && gids.size(0) == S && goff.size(0) == S + 1, "routing tensor shapes mismatch");
 
   const at::cuda::CUDAGuard guard(x.device());
-  ensure_device_init(x.device().index());
+  const int dev = x.device().index();
+  ensure_device_init(dev);
 
   const int ng = (max_groups > 0) ? std::min((int)max_groups, S) : std::min(S, E);
   const int tok_hint = (num_tokens_hint > 0) ? (int)num_tokens_hint : std::max(1, S / 8);
   const cudaStream_t st = at::cuda::getCurrentCUDAStream();
 
-  const MoeCfg* chosen = nullptr;
-  if (wide_scale) {
-    chosen = &W2_WIDE_CFG;
-  } else {
-    const int idx = (cfg < 0) ? pick_default_w2_cfg(tok_hint, N) : (int)cfg;
+  if (!wide_scale) {
+    const int idx = (cfg < 0) ? pick_default_w2_cfg(tok_hint, N, K) : (int)cfg;
+    if (idx == 6) {
+      launch_pf_mtile<2, 2, 64, 0, 1, 2>(
+          w2_qpn.data_ptr<uint8_t>(), s2_qpn.data_ptr<uint8_t>(), g2_scale.data_ptr<float>(),
+          reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), perm.data_ptr<int32_t>(),
+          gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), nullptr,
+          reinterpret_cast<__half*>(out.data_ptr<at::Half>()), N, K, 1, 0.0f, 0.0f, ng, S, dev, st);
+      TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+      return;
+    }
+    if (idx == 7) {
+      launch_pf_mtile<2, 4, 64, 0, 1, 2>(
+          w2_qpn.data_ptr<uint8_t>(), s2_qpn.data_ptr<uint8_t>(), g2_scale.data_ptr<float>(),
+          reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), perm.data_ptr<int32_t>(),
+          gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), nullptr,
+          reinterpret_cast<__half*>(out.data_ptr<at::Half>()), N, K, 1, 0.0f, 0.0f, ng, S, dev, st);
+      TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+      return;
+    }
     TORCH_CHECK(idx >= 0 && idx < NW2, "invalid w2 cfg: ", idx);
-    chosen = &W2_CFGS[idx];
+    W2_CFGS[idx].launch(w2_qpn.data_ptr<uint8_t>(), s2_qpn.data_ptr<uint8_t>(), g2_scale.data_ptr<float>(),
+                        reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), perm.data_ptr<int32_t>(),
+                        gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), nullptr,
+                        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), N, K, 1, 0.0f, 0.0f, ng, st);
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+    return;
   }
-  chosen->launch(w2_qpn.data_ptr<uint8_t>(), s2_qpn.data_ptr<uint8_t>(), g2_scale.data_ptr<float>(),
-                 reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), perm.data_ptr<int32_t>(),
-                 gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), nullptr,
-                 reinterpret_cast<__half*>(out.data_ptr<at::Half>()), N, K, 1, 0.0f, 0.0f, ng, st);
+
+  W2_WIDE_CFG.launch(w2_qpn.data_ptr<uint8_t>(), s2_qpn.data_ptr<uint8_t>(), g2_scale.data_ptr<float>(),
+                     reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), perm.data_ptr<int32_t>(),
+                     gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), nullptr,
+                     reinterpret_cast<__half*>(out.data_ptr<at::Half>()), N, K, 1, 0.0f, 0.0f, ng, st);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 
@@ -715,6 +1006,8 @@ std::vector<std::string> w13_configs() {
   for (int i = 0; i < NW13; i++)
     v.push_back(std::to_string(i) + ":" + std::to_string(W13_CFGS[i].r8) + ":" + std::to_string(W13_CFGS[i].cols) +
                 ":" + W13_CFGS[i].name);
+  v.push_back("5:64:64:w13 pf64x64 flat mtile");
+  v.push_back("6:64:128:w13 pf64x128 flat mtile");
   return v;
 }
 
@@ -723,6 +1016,8 @@ std::vector<std::string> w2_configs() {
   for (int i = 0; i < NW2; i++)
     v.push_back(std::to_string(i) + ":" + std::to_string(W2_CFGS[i].r8) + ":" + std::to_string(W2_CFGS[i].cols) +
                 ":" + W2_CFGS[i].name);
+  v.push_back("6:64:64:w2 pf64x64 flat mtile");
+  v.push_back("7:64:128:w2 pf64x128 flat mtile");
   return v;
 }
 

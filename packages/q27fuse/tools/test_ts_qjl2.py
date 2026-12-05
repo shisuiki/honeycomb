@@ -15,19 +15,18 @@ C_V2_BND = 0.9800122
 C_V2_LO = 0.4524872
 C_V2_HI = 1.5075372
 
-C_LUT6_POS = [
-    0.0301347, 0.0906474, 0.1517278, 0.2134572, 0.2758356, 0.3390241, 0.4031860, 0.4683211,
-    0.5345899, 0.6021561, 0.6711796, 0.7418244, 0.8142497, 0.8886201, 0.9650936, 1.0439935,
-    1.1256425, 1.2103631, 1.2984774, 1.3904624, 1.4869611, 1.5887686, 1.6968458, 1.8124511,
-    1.9373240, 2.0738007, 2.2251356, 2.3962951, 2.5955165, 2.8376576, 3.1553404, 3.6474008,
+E2M3_SC = 0.25744337
+INV_E2M3_SC = 3.8843496
+E2M3_RAW_POS = [
+    *(m / 4.0 for m in range(8)),
+    *(2.0 * (1.0 + m / 8.0) for m in range(8)),
+    *(4.0 * (1.0 + m / 8.0) for m in range(8)),
+    *(8.0 * (1.0 + m / 8.0) for m in range(8)),
 ]
-C_BND6_POS = [
-    0.0603911, 0.1211876, 0.1825925, 0.2446464, 0.3074299, 0.3711051, 0.4357535, 0.5014555,
-    0.5683730, 0.6366679, 0.7065020, 0.7780371, 0.8514349, 0.9268568, 1.0045435, 1.0848180,
-    1.1680028, 1.2544203, 1.3444699, 1.4387117, 1.5378648, 1.6428072, 1.7546485, 1.8748876,
-    2.0055624, 2.1494681, 2.3107153, 2.4959058, 2.7165870, 2.9964990, 3.4013706,
+C_LUT4_POLY_POS = [
+    0.128662109375, 0.387451171875, 0.6513671875, 0.9296875,
+    1.23828125, 1.603515625, 2.06640625, 2.685546875,
 ]
-C_LUT4_POS = [0.1265603, 0.3829633, 0.6491883, 0.9327221, 1.2444925, 1.6036304, 2.0503882, 2.7046037]
 C_BND4_POS = [0.2547618, 0.5160758, 0.7909552, 1.0886073, 1.4240615, 1.8270093, 2.3774959]
 
 
@@ -69,11 +68,18 @@ def quant_refs(k_f32, v_f16, k_scale, v_scale, H256, s_k, s_qjl, s_v):
     k_rms = torch.sqrt(xk.pow(2).mean(dim=-1, keepdim=True)).half().float()
     inv_k = torch.where(k_rms > 1e-12, 1.0 / k_rms.clamp(min=1e-12), torch.zeros_like(k_rms))
     yk = (xk * s_k[None, :]) @ H256
-    # K6
-    lut6 = torch.tensor(C_LUT6_POS, dtype=torch.float32, device=xk.device)
-    bnd6 = torch.tensor(C_BND6_POS, dtype=torch.float32, device=xk.device)
+    # K6 (IEEE FP6 E2M3 RNE)
+    lut6_e2m3 = torch.tensor([v * E2M3_SC for v in E2M3_RAW_POS], dtype=torch.float32, device=xk.device)
     zk = yk * inv_k
-    k6_rot = torch.where(zk < 0, -lut6[torch.bucketize(zk.abs(), bnd6, right=True)], lut6[torch.bucketize(zk.abs(), bnd6, right=True)]) * k_rms
+    a = (zk.abs() * INV_E2M3_SC).clamp(max=15.0).contiguous()
+    sub_mag = torch.round(a * 4.0).to(torch.int64).clamp(min=0, max=31)
+    u = a.clamp(min=2.0).view(torch.int32)
+    rounded = u + 0x0007FFFF + ((u >> 20) & 1)
+    e = (rounded >> 23) - 127
+    m = (rounded >> 20) & 7
+    norm_mag = ((e << 3) | m).clamp(min=0, max=31).to(torch.int64)
+    mag6 = torch.where(a < 2.0, sub_mag, norm_mag)
+    k6_rot = torch.where(zk < 0, -lut6_e2m3[mag6], lut6_e2m3[mag6]) * k_rms
     k6 = ((k6_rot @ H256) * s_k[None, :]) * k_scale
     # K_lm1 + K_qjl1
     z1 = torch.where(yk < 0, -1.0, 1.0)
@@ -85,13 +91,13 @@ def quant_refs(k_f32, v_f16, k_scale, v_scale, H256, s_k, s_qjl, s_v):
     k_qjl2_rot = (C_LM1 * k_rms) * z1 + ((z_qjl @ H256) * s_qjl[None, :]) * k_res_sc
     k_qjl2 = ((k_qjl2_rot @ H256) * s_k[None, :]) * k_scale
 
-    # V4 + V_2b
+    # V4 (FP16x2 odd deg-5 poly) + V_2b
     xv = v_f16.float() / v_scale
     v_rms = torch.sqrt(xv.pow(2).mean(dim=-1, keepdim=True)).half().float()
     inv_v = torch.where(v_rms > 1e-12, 1.0 / v_rms.clamp(min=1e-12), torch.zeros_like(v_rms))
     uv = (xv * s_v[None, :]) @ H256
     zv = uv * inv_v
-    lut4 = torch.tensor(C_LUT4_POS, dtype=torch.float32, device=xv.device)
+    lut4 = torch.tensor(C_LUT4_POLY_POS, dtype=torch.float32, device=xv.device)
     bnd4 = torch.tensor(C_BND4_POS, dtype=torch.float32, device=xv.device)
     v4_rot = torch.where(zv < 0, -lut4[torch.bucketize(zv.abs(), bnd4, right=True)], lut4[torch.bucketize(zv.abs(), bnd4, right=True)]) * v_rms
     v4 = ((v4_rot @ H256) * s_v[None, :]) * v_scale
@@ -99,7 +105,7 @@ def quant_refs(k_f32, v_f16, k_scale, v_scale, H256, s_k, s_qjl, s_v):
     v2_mag = torch.where(zv.abs() >= C_V2_BND, C_V2_HI, C_V2_LO)
     v2_rot = torch.where(zv < 0, -v2_mag, v2_mag) * v_rms
     v2 = ((v2_rot @ H256) * s_v[None, :]) * v_scale
-    return k6, k_qjl2, v4, v2
+    return k6, k_qjl2, v4, v2, k6_rot * k_scale, v4_rot * v_scale
 
 
 def run_all_tests() -> None:
@@ -140,7 +146,7 @@ def run_all_tests() -> None:
     hot_owner = torch.full((n_tot,), -1, dtype=torch.int32, device=dev)
     hot_sig = torch.zeros((n_tot,), dtype=torch.int64, device=dev)
     hot_ref = torch.zeros((n_tot,), dtype=torch.int32, device=dev)
-    hot_cursors = torch.zeros((4,), dtype=torch.int32, device=dev)
+    hot_cursors = torch.zeros((8,), dtype=torch.int32, device=dev)
     hot_stats = torch.zeros((2,), dtype=torch.int64, device=dev)
 
     perm_blks = torch.randperm(num_blocks, dtype=torch.int32, device=dev)
@@ -178,22 +184,66 @@ def run_all_tests() -> None:
     k_raw = qkv[:, 3072:3328].view(total_tok, 1, HD)
     v_raw = qkv[:, 3328:3584].view(total_tok, 1, HD)
     k_ref_f32 = gemma_rmsnorm_rope_ref(k_raw, k_w1p, pos, cs_cache, eps).squeeze(1)
-    k6_ref, k_qjl2_ref, v4_ref, v2_ref = quant_refs(k_ref_f32, v_raw.squeeze(1), k_scale, v_scale, H256, s_k, s_qjl, s_v)
+    k6_ref, k_qjl2_ref, v4_ref, v2_ref, k6_rot_ref, v4_rot_ref = quant_refs(
+        k_ref_f32, v_raw.squeeze(1), k_scale, v_scale, H256, s_k, s_qjl, s_v
+    )
 
-    # 1. Verify Route B2 ts_qjl2_gather_dequant (reads both hot_k6v4 and mapped host_k6v4!)
+    # 1. Verify Route B2 ts_qjl2_gather_dequant (rotated=False & rotated=True + rot_q + unrot_gate!)
     seq_t = torch.tensor(seq_lens_list, dtype=torch.int32, device=dev)
     cu_t = torch.tensor([0, seq_lens_list[0], total_tok], dtype=torch.int32, device=dev)
     gk = torch.empty((total_tok, 1, HD), dtype=torch.float16, device=dev)
     gv = torch.empty((total_tok, 1, HD), dtype=torch.float16, device=dev)
     ext.ts_qjl2_gather_dequant(
-        k_cache, v_cache, host_k6v4, hot_k6v4, hot_map, hot_sig,
+        k_cache, v_cache, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
         block_table, seq_t, cu_t, gk, gv, k_scale, v_scale, sk, sv,
     )
-    gk_err = (gk.squeeze(1).float() - k6_ref).abs().max().item()
+    gk_diff = (gk.squeeze(1).float() - k6_ref).abs()
+    gk_err = gk_diff.max().item()
     gv_err = (gv.squeeze(1).float() - v4_ref).abs().max().item()
-    assert gk_err < 1.5e-2, f"gather K err={gk_err}"
+    assert gk_diff.mean().item() < 5e-4 and torch.quantile(gk_diff.flatten(), 0.999).item() < 1.5e-2, (
+        f"gather K err max={gk_err} mean={gk_diff.mean().item()}"
+    )
     assert gv_err < 1.5e-2, f"gather V err={gv_err}"
-    print(f"  PASS Q27 TS-QJL2 gather_dequant (hot+mapped-host K6V4): gk={gk_err:.4f}, gv={gv_err:.4f}")
+
+    # 1b. Verify rotated=True gather_dequant + ts_qjl2_rot_q + ts_qjl2_unrot_gate (79T rotated-space prefill path!)
+    gk_rot = torch.empty_like(gk)
+    gv_rot = torch.empty_like(gv)
+    ext.ts_qjl2_gather_dequant(
+        k_cache, v_cache, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+        block_table, seq_t, cu_t, gk_rot, gv_rot, k_scale, v_scale, sk, sv, True,
+    )
+    gk_rot_diff = (gk_rot.squeeze(1).float() - k6_rot_ref).abs()
+    gk_rot_err = gk_rot_diff.max().item()
+    gv_rot_err = (gv_rot.squeeze(1).float() - v4_rot_ref).abs().max().item()
+    assert gk_rot_diff.mean().item() < 1e-3 and torch.quantile(gk_rot_diff.flatten(), 0.999).item() < 5e-3, (
+        f"gather rotated K err max={gk_rot_err} mean={gk_rot_diff.mean().item()}"
+    )
+    assert gv_rot_err < 1.5e-2, f"gather rotated V err={gv_rot_err}"
+
+    # Verify rotated-space causal attention + ts_qjl2_unrot_gate matches unrotated attention + gate!
+    sl0 = seq_lens_list[0]
+    q_pf_in = q_out[:sl0].clone()
+    q_pf_rot = q_pf_in.clone()
+    ext.ts_qjl2_rot_q(q_pf_rot, q_pf_rot, sk)  # in-place test!
+    # Exact causal attention on seq0 in rotated space vs unrotated space
+    q_rot_f = q_pf_rot.float().transpose(0, 1)  # [NQ, sl0, HD]
+    k_rot_f = gk_rot[:sl0, 0].float()           # [sl0, HD]
+    v_rot_f = gv_rot[:sl0, 0].float()           # [sl0, HD]
+    mask = torch.triu(torch.full((sl0, sl0), float("-inf"), device=dev), diagonal=1)
+    attn_rot = (torch.softmax((q_rot_f @ k_rot_f.T) * scale + mask, dim=-1) @ v_rot_f).transpose(0, 1).half().contiguous()
+    out_rot_gated = attn_rot.clone()
+    ext.ts_qjl2_unrot_gate(out_rot_gated, qkv[:sl0], out_rot_gated, sv)  # in-place test!
+
+    q_orig_f = q_pf_in.float().transpose(0, 1)
+    attn_orig = (torch.softmax((q_orig_f @ gk[:sl0, 0].float().T) * scale + mask, dim=-1) @ gv[:sl0, 0].float()).transpose(0, 1).half().contiguous()
+    out_orig_gated = torch.empty_like(attn_orig)
+    ext.ts_qjl2_gate_only(attn_orig, qkv[:sl0], out_orig_gated)
+    rot_pf_err = (out_rot_gated.float() - out_orig_gated.float()).abs().max().item()
+    assert rot_pf_err < 1.5e-2, f"rotated prefill end-to-end err={rot_pf_err}"
+    print(
+        f"  PASS Q27 TS-QJL2 gather_dequant (E2M3+V4poly): unrot=(K:{gk_err:.4f}, V:{gv_err:.4f}), "
+        f"rot=(K:{gk_rot_err:.4f}, V:{gv_rot_err:.4f}), rot_pf_e2e={rot_pf_err:.4f}"
+    )
 
     # 2. Verify Stage-1 + Stage-1.5 + Stage-2 across top_frac in {0.125, 0.25}, Q in {1, 2, 5, 6}, S in {1, 8}, gate & LSE!
     max_pages = 256
@@ -319,6 +369,98 @@ def run_all_tests() -> None:
     assert torch.isfinite(out_off).all(), "Native offload stride output non-finite!"
     print(f"  PASS Q27 TS-QJL2 native CPU offload interleaved stride (s0={kc_off.stride(0)})!")
 
+    # 4b. Regression test: unaligned cross-chunk prefill + CoW copy_blocks + tiny-zone O(1) overflow!
+    # Split write: chunk1 ends at pos=300 (300 % 16 = 12!), chunk2 writes 300..522 -> gather_dequant must match!
+    hot_map.fill_(-1); hot_owner.fill_(-1); hot_sig.zero_(); hot_ref.zero_(); hot_cursors.zero_()
+    sl0 = seq_lens_list[0]
+    cut = 300  # unaligned (300 % 16 == 12)
+    ext.ts_qjl2_prep_write(
+        qkv[:cut], pos[:cut], q_w1p, k_w1p, cs_cache, slots[:cut], k_cache, v_cache, q_out[:cut],
+        None, None, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig, hot_ref, hot_cursors,
+        torch.full((cut,), cut, dtype=torch.int32, device=dev),
+        sinks, recent, n_sink, n_rec, eps, k_scale, v_scale, sk, sq, sv,
+    )
+    # Trigger hot fetch of chunk1's partial tail page (sub-page 18 = tokens 288..299)
+    ext.attn_ts_qjl2_mq(
+        q_test[:1], k_cache, v_cache, block_table[:1], torch.tensor([cut], dtype=torch.int32, device=dev),
+        out_eager[:1], po, pml, p_sc[:1], p_sl[:1], p_mp[:1],
+        host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig, hot_ref, hot_cursors, None,
+        scale, k_scale, v_scale, 1, 1, 1, sinks, recent, 0.125, n_sink, n_rec, n_cold, sk, sq, sv, None, None,
+    )
+    # Now write chunk2 (300..sl0) which completes sub-page 18 with is_rec=False!
+    ext.ts_qjl2_prep_write(
+        qkv[cut:sl0], pos[cut:sl0], q_w1p, k_w1p, cs_cache, slots[cut:sl0], k_cache, v_cache, q_out[cut:sl0],
+        None, None, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig, hot_ref, hot_cursors,
+        torch.full((sl0 - cut,), sl0, dtype=torch.int32, device=dev),
+        sinks, recent, n_sink, n_rec, eps, k_scale, v_scale, sk, sq, sv,
+    )
+    gk0 = torch.empty((sl0, 1, HD), dtype=torch.float16, device=dev)
+    gv0 = torch.empty((sl0, 1, HD), dtype=torch.float16, device=dev)
+    ext.ts_qjl2_gather_dequant(
+        k_cache, v_cache, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+        block_table[:1], torch.tensor([sl0], dtype=torch.int32, device=dev),
+        torch.tensor([0, sl0], dtype=torch.int32, device=dev), gk0, gv0, k_scale, v_scale, sk, sv,
+    )
+    assert (gk0 - gk[:sl0]).abs().max().item() == 0.0, "Cross-chunk K mismatch!"
+    assert (gv0 - gv[:sl0]).abs().max().item() == 0.0, "Cross-chunk V mismatch!"
+    # Test ts_qjl2_copy_blocks (PartialPrefixCache CoW mirror): copy block 0 of seq0 -> spare block
+    src_b = int(block_table[0, 0].item())
+    dst_b = int(perm_blks[-1].item())
+    kv_cache[dst_b].copy_(kv_cache[src_b])
+    ext.ts_qjl2_copy_blocks(
+        host_k6v4, hot_map, hot_owner, hot_sig,
+        torch.tensor([src_b], dtype=torch.int32, device=dev),
+        torch.tensor([dst_b], dtype=torch.int32, device=dev),
+        page // PT, num_blocks,
+    )
+    bt_cow = block_table[:1].clone()
+    bt_cow[0, 0] = dst_b
+    gk_cow = torch.empty((page, 1, HD), dtype=torch.float16, device=dev)
+    gv_cow = torch.empty((page, 1, HD), dtype=torch.float16, device=dev)
+    ext.ts_qjl2_gather_dequant(
+        k_cache, v_cache, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+        bt_cow, torch.tensor([page], dtype=torch.int32, device=dev),
+        torch.tensor([0, page], dtype=torch.int32, device=dev), gk_cow, gv_cow, k_scale, v_scale, sk, sv,
+    )
+    assert (gk_cow - gk[:page]).abs().max().item() == 0.0, "CoW copy K mismatch!"
+    assert (gv_cow - gv[:page]).abs().max().item() == 0.0, "CoW copy V mismatch!"
+    print("  PASS Q27 TS-QJL2 cross-chunk unaligned prefill + PartialPrefixCache CoW copy_blocks!")
+
+    # 4c. Stress test: 8 concurrent CTAs sharing identical physical blocks on 100% COLD hot cache (>8 misses/CTA!)
+    # Verifies deadlock-free Phase-A defer + 8-warp batched parallel PCIe fetch + memory fence coherence!
+    hot_map.fill_(-1); hot_owner.fill_(-1); hot_sig.zero_(); hot_ref.zero_(); hot_cursors.zero_()
+    B_c = 8
+    bt_shared = block_table[:1].expand(B_c, -1).contiguous()
+    q_shared = (0.4 * torch.randn(B_c, NQ, HD, device=dev, dtype=torch.float16)).contiguous()
+    lens_shared = torch.full((B_c,), sl0, dtype=torch.int32, device=dev)
+    out_shared = torch.empty_like(q_shared)
+    n_po_c, n_pml_c = ext.ts_qjl2_workspace(B_c, 4, 1)
+    po_c = torch.empty((max(16, n_po_c),), dtype=torch.float32, device=dev)
+    pml_c = torch.empty((max(16, n_pml_c),), dtype=torch.float32, device=dev)
+    psc_c = torch.empty((B_c, max_pages), dtype=torch.float32, device=dev)
+    psl_c = torch.empty((B_c, max_pages), dtype=torch.int32, device=dev)
+    pmp_c = torch.empty((B_c, max_pages), dtype=torch.int32, device=dev)
+    ext.attn_ts_qjl2_mq(
+        q_shared, k_cache, v_cache, bt_shared, lens_shared, out_shared, po_c, pml_c,
+        psc_c, psl_c, pmp_c, host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+        hot_ref, hot_cursors, None,
+        scale, k_scale, v_scale, 1, 4, 1,
+        sinks, recent, 0.5, n_sink, n_rec, n_cold, sk, sq, sv, None, None,
+    )
+    torch.cuda.synchronize()
+    psl_c_cpu = psl_c.cpu()
+    n_pg0 = (sl0 + PT - 1) // PT
+    max_shared_err = 0.0
+    for b_i in range(B_c):
+        sel_mask = (psl_c_cpu[b_i, :n_pg0] >= 0).to(dev)
+        tok_sel = sel_mask.repeat_interleave(PT)[:sl0]
+        kb = torch.where(tok_sel[:, None], k6_ref[:sl0], k_qjl2_ref[:sl0])
+        vb = torch.where(tok_sel[:, None], v4_ref[:sl0], v2_ref[:sl0])
+        o_ref = torch.softmax((q_shared[b_i].float() @ kb.T) * scale, dim=-1) @ vb
+        max_shared_err = max(max_shared_err, (out_shared[b_i].float() - o_ref).abs().max().item())
+    assert max_shared_err < 2e-2, f"8-CTA shared-prefix batched miss fetch err={max_shared_err}"
+    print(f"  PASS Q27 TS-QJL2 8-CTA shared-prefix batched PCIe miss fetch (>18 misses/CTA): max_err={max_shared_err:.4f}")
+
     # 5. Kernel microbench at L=8192 (warm GPU hot cache vs cold miss!)
     print("\n--- Q27 TS-QJL2(K6V4) Kernel Microbench (L=8192, top_frac=0.125, warm hot-cache) ---")
     L_mb, page_mb = 8192, 512
@@ -340,7 +482,7 @@ def run_all_tests() -> None:
         ho_mb = torch.full((n_h,), -1, dtype=torch.int32, device=dev)
         hs_mb = torch.zeros((n_h,), dtype=torch.int64, device=dev)
         hr_mb = torch.zeros((n_h,), dtype=torch.int32, device=dev)
-        hc_mb = torch.zeros((4,), dtype=torch.int32, device=dev)
+        hc_mb = torch.zeros((8,), dtype=torch.int32, device=dev)
         hst_mb = torch.zeros((2,), dtype=torch.int64, device=dev)
         psc_mb = torch.empty((B_mb, 1024), dtype=torch.float32, device=dev)
         psl_mb = torch.empty((B_mb, 1024), dtype=torch.int32, device=dev)

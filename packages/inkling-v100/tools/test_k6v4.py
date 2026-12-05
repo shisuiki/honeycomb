@@ -19,19 +19,15 @@ G = 3
 D_REL = 16
 E_REL = 1024
 
-C_LUT6_POS = [
-    0.0299725, 0.0901607, 0.1509166, 0.2123216, 0.2743755, 0.3372397, 0.4010772, 0.4658879,
-    0.5318324, 0.5990744, 0.6676137, 0.7376099, 0.8093866, 0.8831084, 0.9589336, 1.0371852,
-    1.1181861, 1.2022588, 1.2897254, 1.3810627, 1.4769140, 1.5779209, 1.6850275, 1.7995117,
-    1.9229428, 2.0575116, 2.2064455, 2.3746119, 2.5699029, 2.8068285, 3.1164274, 3.5927253,
+E2M3_SC = 0.25744337
+INV_E2M3_SC = 3.8843496
+C_E2M3_POS = [
+    ((m / 4.0) if e == 0 else (2**e) * (1.0 + m / 8.0)) * E2M3_SC
+    for e in range(4)
+    for m in range(8)
 ]
-C_BND6_POS = [
-    0.0600666, 0.1205387, 0.1816191, 0.2433485, 0.3058076, 0.3691584, 0.4334825, 0.4988602,
-    0.5654534, 0.6333441, 0.7026117, 0.7734982, 0.8462475, 0.9210210, 0.9980594, 1.0776857,
-    1.1602225, 1.2459922, 1.3353941, 1.4289885, 1.5274174, 1.6314741, 1.7422695, 1.8612272,
-    1.9902272, 2.1319785, 2.2905288, 2.4722574, 2.6883657, 2.9616280, 3.3545763,
-]
-C_LUT4_POS = [0.1265683, 0.3829876, 0.6489254, 0.9312544, 1.2408714, 1.5970197, 2.0388503, 2.6826563]
+# Exact IEEE FP16x2 odd Deg-5 polynomial values for V4 magnitudes 0..7 (0x3C40 bias, C1/C3/C5)
+C_LUT4_POS = [0.128662109375, 0.387451171875, 0.6513671875, 0.9296875, 1.23828125, 1.603515625, 2.06640625, 2.685546875]
 C_BND4_POS = [0.2547779, 0.5159565, 0.7900899, 1.0860629, 1.4189456, 1.8179350, 2.3607533]
 
 
@@ -66,10 +62,16 @@ def q_k6_ref(k: torch.Tensor, H128: torch.Tensor, s_k: torch.Tensor) -> torch.Te
     inv = torch.where(rms > 1e-12, 1.0 / rms.clamp(min=1e-12), torch.zeros_like(rms))
     rot = (x * s_k[None, :, :]) @ H128
     z = rot * inv
-    lut = torch.tensor(C_LUT6_POS, dtype=torch.float32, device=k.device)
-    bnd = torch.tensor(C_BND6_POS, dtype=torch.float32, device=k.device)
-    idx = torch.bucketize(z.abs(), bnd, right=True)
-    mag = lut[idx]
+    a = (z.abs() * INV_E2M3_SC).clamp(max=15.0)
+    sub_code = torch.round(a * 4.0).to(torch.int64)
+    u = a.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    rounded = u + 0x7FFFF + ((u >> 20) & 1)
+    e = (rounded >> 23) - 127
+    m = (rounded >> 20) & 7
+    norm_code = ((e << 3) | m).clamp(0, 31)
+    code = torch.where(a < 2.0, sub_code, norm_code)
+    lut = torch.tensor(C_E2M3_POS, dtype=torch.float32, device=k.device)
+    mag = lut[code]
     dq_rot = torch.where(z < 0, -mag, mag) * rms
     return (dq_rot @ H128) * s_k[None, :, :]
 
@@ -167,6 +169,8 @@ def run_all_tests() -> None:
             v_in = (0.5 * torch.randn(total_tok, HKV, HD, device=dev, dtype=torch.float16)).contiguous()
             k_in[:, :, 11] *= 6.0
             v_in[:, :, 5] *= 7.0
+            k_in[50].zero_()
+            v_in[50].zero_()
 
             ext.k6v4_scatter_write(
                 k_in, v_in, k_cache, v_cache, slots, pos, tsl,

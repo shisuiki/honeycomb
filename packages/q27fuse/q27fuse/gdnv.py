@@ -27,7 +27,7 @@ import torch
 log = logging.getLogger("q27fuse")
 
 HV, HK, D, DIM, KH = 12, 4, 128, 2560, 5120
-VERIFY, VERIFY_BA, DECODE, VONLY, COMMIT = range(5)
+VERIFY, VERIFY_BA, DECODE, VONLY, COMMIT, VONLY_NORM = range(6)
 CFG_NAMES = ["8x1", "8x2", "8x4", "8x8", "8x16"]          # state columns per warp x warps per CTA
 _E = None
 _BUF = {}          # layer prefix -> uint8 record buffer
@@ -93,11 +93,11 @@ def rec_bytes() -> int:
 # kernel configuration (cfg index into CFG_NAMES) by (mode, requests B, tokens T); test_gdn_verify.py bench
 # (bench 2026-11-22, rolled loops, results/r1/gdnv/t5_unroll.log + t4_v4.log: B=1 -> 8x4; 2 -> 8x8; 4..16 -> 8x4; b/a in the
 # kernel at 32 x 2 -> 8x16; decode 48, 64 -> 8x4)
-VERIFY_CFG = [(1, 2), (2, 3), (10 ** 9, 2)]                         # (max B, cfg)
-VERIFY_BA_CFG = [(10 ** 9, 4)]                                       # > 32 rows (b/a operands: >= 8 warps)
+VERIFY_CFG = [(10 ** 9, 2)]                                          # 8x4 fastest across B=1..32 on V100
+VERIFY_BA_CFG = [(10 ** 9, 4)]                                       # > 64 rows (b/a operands: >= 8 warps)
 DECODE_CFG = [(10 ** 9, 2)]                                          # (b/a operands: >= 4 warps)
 VERIFY_TM = {1: 2, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 8, 8: 8}        # tokens per request -> template capacity
-BA_TM = {1: 2, 2: 2, 3: 4, 4: 4, 5: 5, 6: 6}
+BA_TM = {1: 2, 2: 2, 3: 4, 4: 4, 5: 5, 6: 6, 7: 8, 8: 8}
 BA_CFGS = (3, 4)
 
 
@@ -191,9 +191,9 @@ def spec_replay_args(self):
 
 
 def verify_update(layer, A_log, dt_bias, requests, mixed_qkv, a, b, state, out, num_actual_tokens, direct_out,
-                  query_start, state_indices, slot_selectors, replay=None):
+                  query_start, state_indices, slot_selectors, replay=None, fused_norm=None):
     """layer.verification_update (1Cat's verify_bound contract) on our records: VONLY (convolved qkv in, raw scaled
-    core out, replay commit, records, checkpoint)"""
+    core out, replay commit, records, checkpoint; applies optional v1.5.5+ fused_norm in-place)"""
     tokens = mixed_qkv.shape[0]
     if replay is None:
         raise RuntimeError("q27fuse gdnv: verification without replay records is not supported")
@@ -205,11 +205,36 @@ def verify_update(layer, A_log, dt_bias, requests, mixed_qkv, a, b, state, out, 
     verify_out = (out[:num_actual_tokens].unsqueeze(0) if direct_out
                   else mixed_qkv.new_empty((1, tokens, HV, D)))
     idx = state_indices[:, 0] if state_indices.dim() == 2 else state_indices
-    _hit("verify-only (1Cat route, speculative rows)", layer, tokens)
     from vllm.model_executor.layers.mamba.gdn.spec_replay import get_spec_replay_state
-    run(VONLY, 8, 4, layer, ssm=state, idx=idx, B=int(requests), T=8, n=tokens, qkv=mixed_qkv, a=a, b=b,
+    ccs = commit_ckpt(get_spec_replay_state(), layer, "spec")
+    if fused_norm is not None:
+        fz, fnw, feps = fused_norm
+        vo = verify_out[0]
+        # 1Cat v1.6.0 encodes sigmoid gating via negative eps; gdn_verify.cu implements silu gating (feps > 0).
+        if (float(feps) > 0.0 and vo.dtype == torch.float16 and fz.dtype == torch.float16
+                and fnw.dtype == torch.float16 and vo.is_contiguous() and fz.shape == vo.shape
+                and fz.stride(2) == 1 and fz.stride(1) == D):
+            _hit("verify-only+norm (1Cat v1.6.0 fused route, 8x4)", layer, tokens)
+            core_scratch = mixed_qkv.new_empty((tokens, HV, D))
+            run(VONLY_NORM, 8, 2, layer, ssm=state, idx=idx, B=int(requests), T=8, n=tokens,
+                qkv=mixed_qkv, z=fz.reshape(tokens, HV * D), a=a, b=b,
+                cu=query_start[:requests + 1], rn=rn, rmap=rmap, ckt=ckt, cks=cks,
+                core=core_scratch, y=vo.view(-1, HV * D), rbuf=rbuf, stride=stride, ccs=ccs)
+            return verify_out, state
+    _hit("verify-only (1Cat route, speculative rows, 8x4)", layer, tokens)
+    run(VONLY, 8, 2, layer, ssm=state, idx=idx, B=int(requests), T=8, n=tokens, qkv=mixed_qkv, a=a, b=b,
         cu=query_start[:requests + 1], rn=rn, rmap=rmap, ckt=ckt, cks=cks, core=verify_out.view(-1, HV, D),
-        rbuf=rbuf, stride=stride, ccs=commit_ckpt(get_spec_replay_state(), layer, "spec"))
+        rbuf=rbuf, stride=stride, ccs=ccs)
+    if fused_norm is not None:
+        fz, fnw, feps = fused_norm
+        vo = verify_out[0]
+        if (hasattr(torch.ops._C, "sm70_gdn_rmsnorm_gated_out")
+                and vo.dtype == torch.float16 and fz.dtype == torch.float16
+                and vo.is_contiguous() and fz.shape == vo.shape
+                and fz.stride(2) == 1 and fz.stride(1) == D):
+            torch.ops._C.sm70_gdn_rmsnorm_gated_out(vo, fz, fnw, vo, feps)
+        else:
+            vo.copy_(layer.norm(vo.reshape(-1, D), fz[:tokens].reshape(-1, D)).view(tokens, HV, D))
     return verify_out, state
 
 
@@ -298,6 +323,15 @@ def _finish(layer, y, output, n):
     test (QwenGatedDeltaNetAttention._output_projection) admits it, else projected and copied"""
     if output is not None:
         op = layer.out_proj
+        if (output.shape == (n, 5120) and output.dtype == torch.float16 and output.is_contiguous()
+                and getattr(layer, "output_projection_override", None) is None and op.bias is None
+                and not op.reduce_results and getattr(op, "q27_fp8_gdn_dp", False)):
+            torch.ops.vllm.q27_fp8_linear_dp(
+                output, y, op.weight, op.weight_scale_inv,
+                int(op.sm70_fp8_qpn8_split_k), int(op.sm70_fp8_qpn8_nacc),
+                bool(op.sm70_fp8_qpn8_prefetch), getattr(op, "q27_fp8_native_args", None),
+            )
+            return output
         target = getattr(op, "scheme", None) or getattr(op, "quant_method", None)
         sup = getattr(target, "supports_direct_output", None)
         if (output.shape == (n, layer.hidden_size) and output.dtype == torch.float16 and output.is_contiguous()
@@ -409,7 +443,7 @@ def _ckfix_kernel():
         def ckfix(rows_ptr, idx_mapping_ptr, qsl_ptr, num_computed_ptr, spec_replay_ptr, plain_replay_ptr,
                   spec_ckpt_token_ptr, spec_ccs_ptr, plain_ccs_ptr, block_table_ptrs_ptr, block_table_stride,
                   num_spec, num_plain, MAX_ROWS: tl.constexpr, NUM_GROUPS: tl.constexpr,
-                  MAMBA_BLOCK_SIZE: tl.constexpr, BLOCK: tl.constexpr):
+                  MAMBA_BLOCK_SIZE: tl.constexpr, BLOCK: tl.constexpr, USE_REQ_BT: tl.constexpr = False):
             which = tl.program_id(0)
             offsets = tl.arange(0, BLOCK)
             in_table = offsets < MAX_ROWS
@@ -429,9 +463,10 @@ def _ckfix_kernel():
                 # (2) this step's commit ends exactly on a block boundary: checkpoint the committed state
                 has = live & (rn > 0) & (computed > 0) & (computed % MAMBA_BLOCK_SIZE == 0)
                 column = computed // MAMBA_BLOCK_SIZE - 1
+                bt_row = req if USE_REQ_BT else rows
                 for group in tl.static_range(NUM_GROUPS):
                     table = tl.load(block_table_ptrs_ptr + group).to(tl.pointer_type(tl.int32))
-                    slot = tl.load(table + rows * block_table_stride + column, mask=has, other=-1)
+                    slot = tl.load(table + bt_row * block_table_stride + column, mask=has, other=-1)
                     tl.store(spec_ccs_ptr + group * MAX_ROWS + offsets, tl.where(has, slot, -1), mask=in_table)
             else:                             # plain rows (commit only)
                 live = offsets < num_plain
@@ -441,9 +476,10 @@ def _ckfix_kernel():
                 computed = tl.load(num_computed_ptr + req, mask=live, other=0)
                 has = live & (rn > 0) & (computed > 0) & (computed % MAMBA_BLOCK_SIZE == 0)
                 column = computed // MAMBA_BLOCK_SIZE - 1
+                bt_row = req if USE_REQ_BT else rows
                 for group in tl.static_range(NUM_GROUPS):
                     table = tl.load(block_table_ptrs_ptr + group).to(tl.pointer_type(tl.int32))
-                    slot = tl.load(table + rows * block_table_stride + column, mask=has, other=-1)
+                    slot = tl.load(table + bt_row * block_table_stride + column, mask=has, other=-1)
                     tl.store(plain_ccs_ptr + group * MAX_ROWS + offsets, tl.where(has, slot, -1), mask=in_table)
 
         _CKK = (ckfix, triton)
@@ -476,7 +512,7 @@ def install_ckpt_fix():
         else:
             prev_prepare(self, idx_mapping, query_start_loc, num_computed_tokens, num_draft_tokens_per_req, is_prefilling,
                          num_reqs, block_table_ptrs, block_table_stride, mamba_block_size)
-        if not CKPT_FIX or num_reqs == 0:
+        if not CKPT_FIX or num_reqs == 0 or mamba_block_size <= 0:
             return
         if not hasattr(self, "q27_spec_ccs"):           # state built before install_ckpt_fix: allocate now (eager)
             log.warning("q27fuse gdnv: checkpoint-fix tables allocated late (graphs captured before have no ccs)")
@@ -493,7 +529,8 @@ def install_ckpt_fix():
         k[(2,)](self._rows, idx_mapping, query_start_loc, num_computed_tokens, self.spec_replay, self.plain_replay,
                 self.spec_ckpt_token, self.q27_spec_ccs, self.q27_plain_ccs, block_table_ptrs, block_table_stride,
                 num_spec, num_reqs - num_spec, MAX_ROWS=self.max_rows, NUM_GROUPS=block_table_ptrs.numel(),
-                MAMBA_BLOCK_SIZE=mamba_block_size, BLOCK=triton.next_power_of_2(max(self.max_rows, 16)))
+                MAMBA_BLOCK_SIZE=mamba_block_size, BLOCK=triton.next_power_of_2(max(self.max_rows, 16)),
+                USE_REQ_BT=hasattr(self, "plain_ckpt_slot"))
 
     S.__init__, S.prepare = __init__, prepare
     S._q27_ckfix = True

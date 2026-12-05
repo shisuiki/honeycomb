@@ -15,18 +15,20 @@
 //       * Q is rotated ONCE in-SMEM at CTA start (works on any raw Q: target decode, MTP4, DFly2-KV).
 //       * K6, V4, and optional ExactVPool FP8 tiles are stored in the rotated domain -> ZERO butterflies in QK/PV!
 //       * O is unrotated ONCE in the epilogue via in-register 8-stage warp H_256 butterfly + D_V flip.
-//   - Zero-SMEM warp-shuffle symmetric Lloyd-Max LUTs:
-//       * 64-level K6 centroids are odd-symmetric -> 32 positive magnitudes held across 32 warp lanes + 1 sign bit XOR!
-//       * 16-level V4 centroids are odd-symmetric -> 8 positive magnitudes held across warp lanes + 1 sign bit XOR!
-//       * Scalar k_rms and v_rms folded ONCE into Softmax -> ZERO HMUL2 & ZERO V_scale loads in QK/PV inner loops!
+//   - Zero-SHFL pure-ALU decoders:
+//       * K6 uses IEEE-aligned FP6 E2M3 (30.82 dB Gaussian SQNR, exact FP16 bit-shift decode at 2^-15, 0 SHFL, 0 HMUL2).
+//       * V4 uses FP16x2 odd deg-5 polynomial (20.185 dB, -0.010 dB vs exact Lloyd-Max, 0 SHFL, 0 SMEM).
+//       * Scalar k_rms (folded with E2M3_DEQ_SCALE) and v_rms folded ONCE into Softmax -> ZERO scale loads in QK/PV!
 //   - Optional Exact-FP8 V side-pool for Sinks + Recent window (ExactVPool, 32-token sub-tiles, 64-bit K4_hi sig).
 //
 // Ops exported:
 //   1. k6v4_prep_write(...)      - Fused Q/K Gemma-RMSNorm + M-RoPE + H_256 + K6V4 write (+ ExactVPool)
 //   2. attn_k6v4_mq(...)         - Split-KV HMMA.884 K6V4 decode/verify attention (+ fused sigmoid gate & LSE)
-//   3. k6v4_gather_dequant(...)  - Route B2 warm/chunked prefill gather & dequant (+ ExactVPool + inv H_256)
-//   4. k6v4_gate_only(...)       - Route B1/B2 fused sigmoid gate epilogue
-//   5. k6v4_splits / k6v4_workspace / init
+//   3. k6v4_gather_dequant(...)  - Route B2 warm/chunked prefill gather & dequant (+ rotated-space fast path)
+//   4. k6v4_gate_only(...)       - Route B1 fused sigmoid gate epilogue
+//   5. k6v4_rot_q(...)           - Fused Q rotation H_256(D_K * q) for rotated-space prefill
+//   6. k6v4_unrot_gate(...)      - Fused O unrotation D_V(H_256 * o_rot) * sigmoid(gate) for rotated-space prefill
+//   7. k6v4_splits / k6v4_workspace / init
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -53,39 +55,11 @@ constexpr int TBS = 64;
 constexpr float INV_SQRT256 = 0.0625f;   // exact 1 / sqrt(256) = 1/16
 constexpr double LOG2E = 1.44269504088896340736;
 
-// Exact sphere S^{255} Lloyd-Max positive half centroids & boundaries (converged < 1e-11, MSE_6b = 0.000642 < FP8!)
-__device__ __constant__ uint16_t C_LUT6_H16[32] = {
-    0x27b7u, 0x2dcdu, 0x30dbu, 0x32d5u, 0x346au, 0x356du, 0x3673u, 0x377eu,
-    0x3847u, 0x38d1u, 0x395fu, 0x39efu, 0x3a84u, 0x3b1cu, 0x3bb9u, 0x3c2du,
-    0x3c81u, 0x3cd7u, 0x3d32u, 0x3d90u, 0x3df3u, 0x3e5bu, 0x3ecau, 0x3f40u,
-    0x3fc0u, 0x4026u, 0x4073u, 0x40cbu, 0x4131u, 0x41adu, 0x4250u, 0x434bu,
-};
-
-__device__ __constant__ float C_LUT6_F32[32] = {
-    0.0301347f, 0.0906474f, 0.1517278f, 0.2134572f, 0.2758356f, 0.3390241f, 0.4031860f, 0.4683211f,
-    0.5345899f, 0.6021561f, 0.6711796f, 0.7418244f, 0.8142497f, 0.8886201f, 0.9650936f, 1.0439935f,
-    1.1256425f, 1.2103631f, 1.2984774f, 1.3904624f, 1.4869611f, 1.5887686f, 1.6968458f, 1.8124511f,
-    1.9373240f, 2.0738007f, 2.2251356f, 2.3962951f, 2.5955165f, 2.8376576f, 3.1553404f, 3.6474008f,
-};
-
-__device__ __constant__ float C_BND6_F32[32] = {
-    0.0603911f, 0.1211876f, 0.1825925f, 0.2446464f, 0.3074299f, 0.3711051f, 0.4357535f, 0.5014555f,
-    0.5683730f, 0.6366679f, 0.7065020f, 0.7780371f, 0.8514349f, 0.9268568f, 1.0045435f, 1.0848180f,
-    1.1680028f, 1.2544203f, 1.3444699f, 1.4387117f, 1.5378648f, 1.6428072f, 1.7546485f, 1.8748876f,
-    2.0055624f, 2.1494681f, 2.3107153f, 2.4959058f, 2.7165870f, 2.9964990f, 3.4013706f, 1e30f,
-};
-
-__device__ __constant__ uint16_t C_LUT4_H16[8] = {
-    0x300du, 0x3621u, 0x3932u, 0x3b76u, 0x3cfau, 0x3e6au, 0x401au, 0x4169u,
-};
-
-__device__ __constant__ float C_LUT4_F32[8] = {
-    0.1265603f, 0.3829633f, 0.6491883f, 0.9327221f, 1.2444925f, 1.6036304f, 2.0503882f, 2.7046037f,
-};
-
-__device__ __constant__ float C_BND4_F32[8] = {
-    0.2547618f, 0.5160758f, 0.7909552f, 1.0886073f, 1.4240615f, 1.8270093f, 2.3774959f, 1e30f,
-};
+// IEEE-aligned FP6 E2M3 Gaussian-optimal constants (30.82 dB SQNR, exact FP16 bit-shift decode at 2^-15)
+constexpr float E2M3_SC = 0.25744337f;
+constexpr float INV_E2M3_SC = 3.8843496f;
+constexpr float E2M3_DEQ_SCALE = 8435.9043f;    // E2M3_SC * 32768.0f
+constexpr float E2M3_SMEM_SCALE = 2.059547f;    // E2M3_SC * 8.0f (used after hmul2u(..., 0x6C006C00u))
 
 // ---- Volta sm_70 primitives ----
 __device__ __forceinline__ void mma_rc(float* d, unsigned a0, unsigned a1, unsigned b0, unsigned b1) {
@@ -139,8 +113,19 @@ __device__ __forceinline__ uint64_t ldg64(const void* p) {
 __device__ __forceinline__ uint64_t encode_sig(uint64_t raw) { return raw ? raw : 1ULL; }
 
 __device__ __forceinline__ unsigned hmul2u(unsigned a, unsigned b) {
-  __half2 r = __hmul2(*reinterpret_cast<__half2*>(&a), *reinterpret_cast<__half2*>(&b));
-  return *reinterpret_cast<unsigned*>(&r);
+  __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), *reinterpret_cast<const __half2*>(&b));
+  return *reinterpret_cast<const unsigned*>(&r);
+}
+
+__device__ __forceinline__ unsigned hadd2u(unsigned a, unsigned b) {
+  __half2 r = __hadd2(*reinterpret_cast<const __half2*>(&a), *reinterpret_cast<const __half2*>(&b));
+  return *reinterpret_cast<const unsigned*>(&r);
+}
+
+__device__ __forceinline__ unsigned hfma2u(unsigned a, unsigned b, unsigned c) {
+  __half2 r = __hfma2(*reinterpret_cast<const __half2*>(&a), *reinterpret_cast<const __half2*>(&b),
+                      *reinterpret_cast<const __half2*>(&c));
+  return *reinterpret_cast<const unsigned*>(&r);
 }
 
 __device__ __forceinline__ float ex2(float x) { return exp2f(x); }
@@ -194,58 +179,57 @@ __device__ __forceinline__ uint8_t f32_to_e4m3fn(float x) {
   return (uint8_t)(sign | (__float_as_uint(t) - 0x46800000u));
 }
 
-// Zero-SMEM warp-shuffle 6-bit K6 decoder: 4 elements from hi16 (4x4b) + lo8 (4x2b) -> two fp16x2 (b0, b1).
-// lut6_mag_reg holds C_LUT6_H16[lane] across lanes 0..31!
-__device__ __forceinline__ void k6x4_to_h2(unsigned hi16, unsigned lo8, unsigned lut6_mag_reg,
-                                           unsigned& b0, unsigned& b1) {
-  auto dec1 = [&](unsigned h4, unsigned l2) -> unsigned {
-    const unsigned mag_idx = ((h4 & 7u) << 2) | (l2 & 3u);
-    const unsigned mag = __shfl_sync(0xffffffffu, lut6_mag_reg, mag_idx);
-    return mag ^ ((h4 & 8u) << 12);   // bit 3 -> FP16 sign bit 15
-  };
-  const unsigned e0 = dec1(hi16 & 0xFu, lo8);
-  const unsigned e1 = dec1((hi16 >> 4) & 0xFu, lo8 >> 2);
-  const unsigned e2 = dec1((hi16 >> 8) & 0xFu, lo8 >> 4);
-  const unsigned e3 = dec1((hi16 >> 12) & 0xFu, lo8 >> 6);
-  b0 = e0 | (e1 << 16);
-  b1 = e2 | (e3 << 16);
+// Zero-SHFL pure-ALU IEEE-aligned FP6 E2M3 decoder (scale 2^-15 exact; multiply by E2M3_DEQ_SCALE).
+// Byte-paired packing for [c0, c1, c2, c3]:
+//   hi16 = hi4[0] | (hi4[2] << 4) | (hi4[1] << 8) | (hi4[3] << 12)
+//   lo8  = lo2[0] | (lo2[2] << 2) | (lo2[1] << 4) | (lo2[3] << 6)
+__device__ __forceinline__ void k6x4_to_h2(unsigned hi16, unsigned lo8, unsigned& b0, unsigned& b1) {
+  const unsigned hp = __byte_perm(hi16, 0u, 0x4140);
+  const unsigned lp = (lo8 & 0xFu) | ((lo8 & 0xF0u) << 12);
+  b0 = ((hp & 0x00080008u) << 12) | ((hp & 0x00070007u) << 9) | ((lp & 0x00030003u) << 7);
+  b1 = ((hp & 0x00800080u) << 8)  | ((hp & 0x00700070u) << 5) | ((lp & 0x000C000Cu) << 5);
 }
 
-// Zero-SMEM warp-shuffle 4-bit V4 decoder: 4 elements from v16 (4x4b) -> two fp16x2 (b0, b1).
-// lut4_mag_reg holds C_LUT4_H16[lane & 7] across lanes 0..31!
-__device__ __forceinline__ void v4x4_to_h2(unsigned v16, unsigned lut4_mag_reg, unsigned& b0, unsigned& b1) {
-  auto dec1 = [&](unsigned v4) -> unsigned {
-    const unsigned mag = __shfl_sync(0xffffffffu, lut4_mag_reg, v4 & 7u);
-    return mag ^ ((v4 & 8u) << 12);
-  };
-  const unsigned e0 = dec1(v16 & 0xFu);
-  const unsigned e1 = dec1((v16 >> 4) & 0xFu);
-  const unsigned e2 = dec1((v16 >> 8) & 0xFu);
-  const unsigned e3 = dec1((v16 >> 12) & 0xFu);
-  b0 = e0 | (e1 << 16);
-  b1 = e2 | (e3 << 16);
+// Zero-SHFL FP16x2 odd degree-5 polynomial V4 decoder (20.185 dB, -0.010 dB from exact Lloyd-Max).
+// Byte-paired packing for [v0, v1, v2, v3]: v16 = v0 | (v2 << 4) | (v1 << 8) | (v3 << 12).
+__device__ __forceinline__ unsigned v4_pair_to_h2(unsigned mag_h2, unsigned sgn_h2) {
+  const unsigned u = hadd2u((mag_h2 << 7) | 0x3C403C40u, 0xBC00BC00u);
+  const unsigned u2 = hmul2u(u, u);
+  const unsigned p = hfma2u(u2, hfma2u(u2, 0x3AAC3AACu, 0x31E531E5u), 0x401E401Eu);
+  return hmul2u(p, u) ^ sgn_h2;
 }
 
-// Branchless 5-step warp-shuffle binary search into 32 positive K6 levels (returns sign<<3 | mag>>2, mag&3)
-__device__ __forceinline__ unsigned quant_k6_code(float z, float bnd6_reg) {
+__device__ __forceinline__ void v4x4_to_h2(unsigned v16, unsigned& b0, unsigned& b1) {
+  const unsigned vp = __byte_perm(v16, 0u, 0x4140);
+  b0 = v4_pair_to_h2(vp & 0x00070007u, (vp & 0x00080008u) << 12);
+  b1 = v4_pair_to_h2((vp >> 4) & 0x00070007u, (vp & 0x00800080u) << 8);
+}
+
+// Branchless pure-ALU RNE FP6 E2M3 encoder -> 6-bit code (sgn<<5) | (e<<3) | m
+__device__ __forceinline__ unsigned quant_k6_e2m3(float z) {
   const unsigned sgn = (z < 0.0f) ? 32u : 0u;
-  const float a = fabsf(z);
-  unsigned lo = (a >= __shfl_sync(0xffffffffu, bnd6_reg, 15)) ? 16u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd6_reg, lo + 7u)) ? 8u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd6_reg, lo + 3u)) ? 4u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd6_reg, lo + 1u)) ? 2u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd6_reg, lo)) ? 1u : 0u;
-  return sgn | lo;   // bit5 = sign, bits 4..0 = mag5 in 0..31
+  const float a = fminf(fabsf(z) * INV_E2M3_SC, 15.0f);
+  const unsigned u = __float_as_uint(a);
+  const unsigned rounded = u + 0x0007FFFFu + ((u >> 20) & 1u);
+  const unsigned mag_raw = (rounded - 0x3F800000u) >> 20;
+  const unsigned mag_hi = (mag_raw > 31u) ? 31u : mag_raw;
+  const unsigned mag_lo = (unsigned)__float2int_rn(a * 4.0f);
+  const unsigned mag = (a < 2.0f) ? mag_lo : mag_hi;
+  return sgn | mag;
 }
 
-// Branchless 3-step warp-shuffle binary search into 8 positive V4 levels (returns sign<<3 | mag3)
-__device__ __forceinline__ unsigned quant_v4_code(float z, float bnd4_reg) {
+// Zero-SHFL register-only 4-bit V4 encoder (returns sign<<3 | mag3 against C_BND4 thresholds)
+__device__ __forceinline__ unsigned quant_v4_code(float z) {
   const unsigned sgn = (z < 0.0f) ? 8u : 0u;
   const float a = fabsf(z);
-  unsigned lo = (a >= __shfl_sync(0xffffffffu, bnd4_reg, 3)) ? 4u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd4_reg, lo + 1u)) ? 2u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd4_reg, lo)) ? 1u : 0u;
-  return sgn | lo;   // bit3 = sign, bits 2..0 = mag3 in 0..7
+  unsigned mag = (a >= 0.2547618f) ? 1u : 0u;
+  mag += (a >= 0.5160758f) ? 1u : 0u;
+  mag += (a >= 0.7909552f) ? 1u : 0u;
+  mag += (a >= 1.0886073f) ? 1u : 0u;
+  mag += (a >= 1.4240615f) ? 1u : 0u;
+  mag += (a >= 1.8270093f) ? 1u : 0u;
+  mag += (a >= 2.3774959f) ? 1u : 0u;
+  return sgn | mag;
 }
 
 // In-register 8-stage full H_256 butterfly across 32 lanes (8 floats/lane -> dims lane*8 + 0..7).
@@ -468,20 +452,28 @@ k_k6v4_prep_write(
       apply_signs8(f, rademacher8_bits(seed_k, 0, lane));
       fwht256_warp<true>(f, lane);
 
-      const float bnd6_reg = C_BND6_F32[lane];
-      unsigned hi_u[8], lo_u[8];
-#pragma unroll
-      for (int e = 0; e < 8; e++) {
-        const unsigned code = quant_k6_code(f[e] * inv_rms, bnd6_reg);
-        hi_u[e] = ((code & 32u) >> 2) | ((code & 31u) >> 2);   // bit3 = sign, bits 2..0 = top3 mag
-        lo_u[e] = code & 3u;                                    // bits 1..0 = bot2 mag
-      }
-      const uint32_t hi_w = (hi_u[0] | (hi_u[1] << 4))
-                          | ((hi_u[2] | (hi_u[3] << 4)) << 8)
-                          | ((hi_u[4] | (hi_u[5] << 4)) << 16)
-                          | ((hi_u[6] | (hi_u[7] << 4)) << 24);
-      const uint16_t lo_h = (uint16_t)((lo_u[0] | (lo_u[1] << 2) | (lo_u[2] << 4) | (lo_u[3] << 6))
-                          | ((lo_u[4] | (lo_u[5] << 2) | (lo_u[6] << 4) | (lo_u[7] << 6)) << 8));
+      const unsigned c0 = quant_k6_e2m3(f[0] * inv_rms);
+      const unsigned c1 = quant_k6_e2m3(f[1] * inv_rms);
+      const unsigned c2 = quant_k6_e2m3(f[2] * inv_rms);
+      const unsigned c3 = quant_k6_e2m3(f[3] * inv_rms);
+      const uint32_t hi16_0 = ((c0 >> 2) & 0xFu)
+                            | (((c2 >> 2) & 0xFu) << 4)
+                            | (((c1 >> 2) & 0xFu) << 8)
+                            | (((c3 >> 2) & 0xFu) << 12);
+      const uint32_t lo8_0  = (c0 & 3u) | ((c2 & 3u) << 2) | ((c1 & 3u) << 4) | ((c3 & 3u) << 6);
+
+      const unsigned c4 = quant_k6_e2m3(f[4] * inv_rms);
+      const unsigned c5 = quant_k6_e2m3(f[5] * inv_rms);
+      const unsigned c6 = quant_k6_e2m3(f[6] * inv_rms);
+      const unsigned c7 = quant_k6_e2m3(f[7] * inv_rms);
+      const uint32_t hi16_1 = ((c4 >> 2) & 0xFu)
+                            | (((c6 >> 2) & 0xFu) << 4)
+                            | (((c5 >> 2) & 0xFu) << 8)
+                            | (((c7 >> 2) & 0xFu) << 12);
+      const uint32_t lo8_1  = (c4 & 3u) | ((c6 & 3u) << 2) | ((c5 & 3u) << 4) | ((c7 & 3u) << 6);
+
+      const uint32_t hi_w = hi16_0 | (hi16_1 << 16);
+      const uint16_t lo_h = (uint16_t)(lo8_0 | (lo8_1 << 8));
 
       *reinterpret_cast<uint32_t*>(blk_ptr + off * 128 + lane * 4) = hi_w;
       *reinterpret_cast<uint16_t*>(blk_ptr + (int64_t)page_size * 128 + off * 64 + lane * 2) = lo_h;
@@ -530,16 +522,17 @@ k_k6v4_prep_write(
     apply_signs8(f, rademacher8_bits(seed_v, 0, lane));
     fwht256_warp<true>(f, lane);
 
-    const float bnd4_reg = C_BND4_F32[lane & 7];
-    unsigned vu[8];
-#pragma unroll
-    for (int e = 0; e < 8; e++) {
-      vu[e] = quant_v4_code(f[e] * inv_rms, bnd4_reg);
-    }
-    const uint32_t v_w = (vu[0] | (vu[1] << 4))
-                       | ((vu[2] | (vu[3] << 4)) << 8)
-                       | ((vu[4] | (vu[5] << 4)) << 16)
-                       | ((vu[6] | (vu[7] << 4)) << 24);
+    const unsigned v0 = quant_v4_code(f[0] * inv_rms);
+    const unsigned v1 = quant_v4_code(f[1] * inv_rms);
+    const unsigned v2 = quant_v4_code(f[2] * inv_rms);
+    const unsigned v3 = quant_v4_code(f[3] * inv_rms);
+    const uint32_t v16_0 = v0 | (v2 << 4) | (v1 << 8) | (v3 << 12);
+    const unsigned v4 = quant_v4_code(f[4] * inv_rms);
+    const unsigned v5 = quant_v4_code(f[5] * inv_rms);
+    const unsigned v6 = quant_v4_code(f[6] * inv_rms);
+    const unsigned v7 = quant_v4_code(f[7] * inv_rms);
+    const uint32_t v16_1 = v4 | (v6 << 4) | (v5 << 8) | (v7 << 12);
+    const uint32_t v_w = v16_0 | (v16_1 << 16);
     *reinterpret_cast<uint32_t*>(blk_ptr + (int64_t)page_size * 192 + off * 128 + lane * 4) = v_w;
     if (lane == 0) {
       __half* meta = reinterpret_cast<__half*>(blk_ptr + (int64_t)page_size * 320 + off * 16);
@@ -742,10 +735,6 @@ k_k6v4_mq(
   }
   if (tid < TBS) Ts[tid] = tbv;
 
-  // Load warp-shuffle symmetric Lloyd-Max LUTs into 2 registers (zero SMEM, zero bank conflicts!)
-  const unsigned lut6_mag_reg = (unsigned)C_LUT6_H16[lane];
-  const unsigned lut4_mag_reg = (unsigned)C_LUT4_H16[lane & 7];
-
   const int qp = (lane >> 2) & 3, hi = (lane >> 4) & 1, l3 = lane & 3;
   const int arow = l3 + 4 * hi;
   const int r0 = (lane & 1) + 4 * hi, c0 = lane & 2;
@@ -884,7 +873,7 @@ k_k6v4_mq(
       Vns[lane] = vn_reg;
     }
 
-    // ---- QK (6-bit Lloyd-Max K6 via zero-SMEM warp-shuffle LUT, 0 HMUL2!) ----
+    // ---- QK (Zero-SHFL pure-ALU FP6 E2M3 decode, 0 SHFL, 0 HMUL2!) ----
     float sc[RG][8], sx[8];
 #pragma unroll
     for (int e = 0; e < 8; e++) {
@@ -901,13 +890,13 @@ k_k6v4_mq(
         const unsigned hi_w = hw[j];
         const unsigned lo_16 = (j & 1) ? (lw[j >> 1] >> 16) : (lw[j >> 1] & 0xFFFFu);
         unsigned b0, b1;
-        k6x4_to_h2(hi_w & 0xFFFFu, lo_16 & 0xFFu, lut6_mag_reg, b0, b1);
+        k6x4_to_h2(hi_w & 0xFFFFu, lo_16 & 0xFFu, b0, b1);
 #pragma unroll
         for (int g = 0; g < RG; g++) {
           const uint2 a = *reinterpret_cast<const uint2*>(qa + g * 8 * QS + 32 * i + 8 * j);
           mma_rc((RG == 1 && (j & 1)) ? sx : sc[g], a.x, a.y, b0, b1);
         }
-        k6x4_to_h2(hi_w >> 16, lo_16 >> 8, lut6_mag_reg, b0, b1);
+        k6x4_to_h2(hi_w >> 16, lo_16 >> 8, b0, b1);
 #pragma unroll
         for (int g = 0; g < RG; g++) {
           const uint2 a = *reinterpret_cast<const uint2*>(qa + g * 8 * QS + 32 * i + 8 * j + 4);
@@ -1012,11 +1001,11 @@ k_k6v4_mq(
         for (int g = 0; g < RG; g++) a[g] = *reinterpret_cast<const uint2*>(Ps + (g * 8 + arow) * PS + 4 * i);
         const unsigned vw = vr0[i][0];
         unsigned b0, b1;
-        v4x4_to_h2(vw & 0xFFFFu, lut4_mag_reg, b0, b1);
+        v4x4_to_h2(vw & 0xFFFFu, b0, b1);
 #pragma unroll
         for (int g = 0; g < RG; g++) mma_rr(o[g][0], a[g].x, a[g].y, b0, b1);
         if constexpr (NB == 2) {
-          v4x4_to_h2(vw >> 16, lut4_mag_reg, b0, b1);
+          v4x4_to_h2(vw >> 16, b0, b1);
 #pragma unroll
           for (int g = 0; g < RG; g++) mma_rr(o[g][1], a[g].x, a[g].y, b0, b1);
         }
@@ -1276,9 +1265,9 @@ k_comb_k6v4(const float* __restrict__ po, const float* __restrict__ pml, const i
 }
 
 // =================================================================================================
-// Op 3: k6v4_gather_dequant (Route B2 warm / chunked prefill -> unrotated FP16 K & V)
+// Op 3: k6v4_gather_dequant (Route B2 warm / chunked prefill -> rotated or unrotated FP16 K & V)
 // =================================================================================================
-template <bool USE_EXACT_POOL>
+template <bool USE_EXACT_POOL, bool ROTATED>
 __global__ void __launch_bounds__(128)
 k_k6v4_gather_dequant(
     const uint8_t* __restrict__ kv_base, int64_t blk_stride, int page_size, int num_blocks, int Hkv,
@@ -1322,30 +1311,41 @@ k_k6v4_gather_dequant(
   const int64_t ex_st = (int64_t)Hkv * HD;
 
   const uint8_t* mp = blk_ptr + r3_off + (int64_t)off * meta_st + (int64_t)h * 16;
-  const float k_rms = __half2float(__ushort_as_half(ldg2(mp))) * k_scale;
+  const float k_rms_s = __half2float(__ushort_as_half(ldg2(mp))) * k_scale * E2M3_SMEM_SCALE;
   const float v_rms = __half2float(__ushort_as_half(ldg2(mp + 2))) * v_scale;
 
-  // 1. Dequantize K6 + inverse H_256 + D_K
+  // 1. Dequantize K6 (FP6 E2M3 zero-SHFL) [+ inverse H_256 + D_K when !ROTATED]
   const uint32_t hi_w = ldg4(blk_ptr + (int64_t)off * k4_st + (int64_t)h * 128 + lane * 4);
   const uint32_t lo_h = (uint32_t)ldg2(blk_ptr + r1_off + (int64_t)off * k2_st + (int64_t)h * 64 + lane * 2);
-  const float lut6_f = C_LUT6_F32[lane];
-  float fk[8];
-#pragma unroll
-  for (int e = 0; e < 8; e++) {
-    const unsigned h4 = (hi_w >> (4 * e)) & 0xFu;
-    const unsigned l2 = (lo_h >> (2 * e)) & 3u;
-    const float mag = __shfl_sync(0xffffffffu, lut6_f, ((h4 & 7u) << 2) | l2);
-    fk[e] = ((h4 & 8u) ? -mag : mag) * k_rms;
+  constexpr unsigned H4096 = 0x6C006C00u;
+  unsigned kb0, kb1, kb2, kb3;
+  k6x4_to_h2(hi_w & 0xFFFFu, lo_h & 0xFFu, kb0, kb1);
+  k6x4_to_h2(hi_w >> 16, lo_h >> 8, kb2, kb3);
+  kb0 = hmul2u(kb0, H4096);
+  kb1 = hmul2u(kb1, H4096);
+  kb2 = hmul2u(kb2, H4096);
+  kb3 = hmul2u(kb3, H4096);
+  const float2 kp0 = __half22float2(*reinterpret_cast<const __half2*>(&kb0));
+  const float2 kp1 = __half22float2(*reinterpret_cast<const __half2*>(&kb1));
+  const float2 kp2 = __half22float2(*reinterpret_cast<const __half2*>(&kb2));
+  const float2 kp3 = __half22float2(*reinterpret_cast<const __half2*>(&kb3));
+  float fk[8] = {
+      kp0.x * k_rms_s, kp0.y * k_rms_s, kp1.x * k_rms_s, kp1.y * k_rms_s,
+      kp2.x * k_rms_s, kp2.y * k_rms_s, kp3.x * k_rms_s, kp3.y * k_rms_s,
+  };
+  if constexpr (!ROTATED) {
+    fwht256_warp<true>(fk, lane);
+    apply_signs8(fk, rademacher8_bits(seed_k, h, lane));
   }
-  fwht256_warp<true>(fk, lane);
-  apply_signs8(fk, rademacher8_bits(seed_k, h, lane));
-  __half2* ok = reinterpret_cast<__half2*>(out_k + warp_id * HD + lane * 8);
+  uint4 ok_v;
+  __half2* ok = reinterpret_cast<__half2*>(&ok_v);
   ok[0] = __floats2half2_rn(fk[0], fk[1]);
   ok[1] = __floats2half2_rn(fk[2], fk[3]);
   ok[2] = __floats2half2_rn(fk[4], fk[5]);
   ok[3] = __floats2half2_rn(fk[6], fk[7]);
+  *reinterpret_cast<uint4*>(out_k + warp_id * HD + lane * 8) = ok_v;
 
-  // 2. Dequantize V (ExactVPool FP8 if hit+sig-match, else V4) + inverse H_256 + D_V
+  // 2. Dequantize V (ExactVPool FP8 if hit+sig-match, else zero-SHFL poly V4) [+ inverse H_256 + D_V when !ROTATED]
   int eslot = -1;
   if constexpr (USE_EXACT_POOL) {
     const int sub_id = pg * (page_size >> 5) + (off >> 5);
@@ -1362,32 +1362,37 @@ k_k6v4_gather_dequant(
     const uint8_t* ep = exact_v + ((int64_t)eslot * TILE + (off & 31)) * ex_st + (int64_t)h * HD + lane * 8;
     const uint2 ew = ldg8(ep);
     unsigned vl0, vh0, vl1, vh1;
-    e4m3x4(ew.x, vl0, vh0);
-    e4m3x4(ew.y, vl1, vh1);
-    const float vsc = v_scale * 256.0f;
+    e4m3x4_unit(ew.x, vl0, vh0);
+    e4m3x4_unit(ew.y, vl1, vh1);
     const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&vl0));
     const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&vh0));
     const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&vl1));
     const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&vh1));
-    fv[0] = p0.x * vsc; fv[1] = p0.y * vsc; fv[2] = p1.x * vsc; fv[3] = p1.y * vsc;
-    fv[4] = p2.x * vsc; fv[5] = p2.y * vsc; fv[6] = p3.x * vsc; fv[7] = p3.y * vsc;
+    fv[0] = p0.x * v_scale; fv[1] = p0.y * v_scale; fv[2] = p1.x * v_scale; fv[3] = p1.y * v_scale;
+    fv[4] = p2.x * v_scale; fv[5] = p2.y * v_scale; fv[6] = p3.x * v_scale; fv[7] = p3.y * v_scale;
   } else {
     const uint32_t vw = ldg4(blk_ptr + r2_off + (int64_t)off * v4_st + (int64_t)h * 128 + lane * 4);
-    const float lut4_f = C_LUT4_F32[lane & 7];
-#pragma unroll
-    for (int e = 0; e < 8; e++) {
-      const unsigned v4 = (vw >> (4 * e)) & 0xFu;
-      const float mag = __shfl_sync(0xffffffffu, lut4_f, v4 & 7u);
-      fv[e] = ((v4 & 8u) ? -mag : mag) * v_rms;
-    }
+    unsigned vb0, vb1, vb2, vb3;
+    v4x4_to_h2(vw & 0xFFFFu, vb0, vb1);
+    v4x4_to_h2(vw >> 16, vb2, vb3);
+    const float2 vp0 = __half22float2(*reinterpret_cast<const __half2*>(&vb0));
+    const float2 vp1 = __half22float2(*reinterpret_cast<const __half2*>(&vb1));
+    const float2 vp2 = __half22float2(*reinterpret_cast<const __half2*>(&vb2));
+    const float2 vp3 = __half22float2(*reinterpret_cast<const __half2*>(&vb3));
+    fv[0] = vp0.x * v_rms; fv[1] = vp0.y * v_rms; fv[2] = vp1.x * v_rms; fv[3] = vp1.y * v_rms;
+    fv[4] = vp2.x * v_rms; fv[5] = vp2.y * v_rms; fv[6] = vp3.x * v_rms; fv[7] = vp3.y * v_rms;
   }
-  fwht256_warp<true>(fv, lane);
-  apply_signs8(fv, rademacher8_bits(seed_v, h, lane));
-  __half2* ov = reinterpret_cast<__half2*>(out_v + warp_id * HD + lane * 8);
+  if constexpr (!ROTATED) {
+    fwht256_warp<true>(fv, lane);
+    apply_signs8(fv, rademacher8_bits(seed_v, h, lane));
+  }
+  uint4 ov_v;
+  __half2* ov = reinterpret_cast<__half2*>(&ov_v);
   ov[0] = __floats2half2_rn(fv[0], fv[1]);
   ov[1] = __floats2half2_rn(fv[2], fv[3]);
   ov[2] = __floats2half2_rn(fv[4], fv[5]);
   ov[3] = __floats2half2_rn(fv[6], fv[7]);
+  *reinterpret_cast<uint4*>(out_v + warp_id * HD + lane * 8) = ov_v;
 }
 
 // =================================================================================================
@@ -1412,6 +1417,66 @@ k_k6v4_gate_only(const __half* attn_tmp, const __half* __restrict__ qkv, int64_t
     oh[e] = __floats2half2_rn(af.x * sigm_f32(gf.x), af.y * sigm_f32(gf.y));
   }
   *reinterpret_cast<uint4*>(out + (n * NQ + h) * HD + off) = ov;
+}
+
+// =================================================================================================
+// Op 5: k6v4_rot_q (applies D_K then H_256 to [M, 6, 256] FP16 queries; supports q_out == q_in!)
+// =================================================================================================
+__global__ void __launch_bounds__(192)
+k_k6v4_rot_q(const __half* q_in, __half* q_out, uint32_t seed_k) {
+  const int64_t n = (int64_t)blockIdx.x;
+  const int h_q = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int off = lane * 8;
+  const uint4 qv = *reinterpret_cast<const uint4*>(q_in + (n * NQ + h_q) * HD + off);
+  const __half2* qh = reinterpret_cast<const __half2*>(&qv);
+  float f[8];
+#pragma unroll
+  for (int e = 0; e < 4; e++) {
+    const float2 p = __half22float2(qh[e]);
+    f[2 * e] = p.x;
+    f[2 * e + 1] = p.y;
+  }
+  apply_signs8(f, rademacher8_bits(seed_k, 0, lane));
+  fwht256_warp<true>(f, lane);
+  uint4 ov;
+  __half2* oh = reinterpret_cast<__half2*>(&ov);
+#pragma unroll
+  for (int e = 0; e < 4; e++) oh[e] = __floats2half2_rn(f[2 * e], f[2 * e + 1]);
+  *reinterpret_cast<uint4*>(q_out + (n * NQ + h_q) * HD + off) = ov;
+}
+
+// =================================================================================================
+// Op 6: k6v4_unrot_gate (applies H_256 then D_V + fused sigmoid(gate); supports out == attn_rot!)
+// =================================================================================================
+__global__ void __launch_bounds__(192)
+k_k6v4_unrot_gate(const __half* attn_rot, const __half* __restrict__ qkv, int64_t stride_qkv,
+                  __half* out, uint32_t seed_v) {
+  const int64_t n = (int64_t)blockIdx.x;
+  const int h_q = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int off = lane * 8;
+  const uint4 av = *reinterpret_cast<const uint4*>(attn_rot + (n * NQ + h_q) * HD + off);
+  const __half2* ah = reinterpret_cast<const __half2*>(&av);
+  float f[8];
+#pragma unroll
+  for (int e = 0; e < 4; e++) {
+    const float2 p = __half22float2(ah[e]);
+    f[2 * e] = p.x;
+    f[2 * e + 1] = p.y;
+  }
+  fwht256_warp<true>(f, lane);
+  apply_signs8(f, rademacher8_bits(seed_v, 0, lane));
+  const uint4 gv = ldg16(qkv + n * stride_qkv + h_q * 512 + 256 + off);
+  const __half2* gh = reinterpret_cast<const __half2*>(&gv);
+  uint4 ov;
+  __half2* oh = reinterpret_cast<__half2*>(&ov);
+#pragma unroll
+  for (int e = 0; e < 4; e++) {
+    const float2 gf = __half22float2(gh[e]);
+    oh[e] = __floats2half2_rn(f[2 * e] * sigm_f32(gf.x), f[2 * e + 1] * sigm_f32(gf.y));
+  }
+  *reinterpret_cast<uint4*>(out + (n * NQ + h_q) * HD + off) = ov;
 }
 
 // ---- Capacity / split planning (cached once per device; 100% CUDA-graph safe) ----
@@ -1692,7 +1757,7 @@ void attn_k6v4_mq(
   const cudaStream_t st = at::cuda::getCurrentCUDAStream();
 
   const int S_eff = plan_splits_dev(dev, B * Hkv, (int)S, (int)Q, use_exact);
-  const float sl2 = (float)(scale * k_scale * LOG2E);
+  const float sl2 = (float)(scale * k_scale * LOG2E * (double)E2M3_DEQ_SCALE);
   const float vsc_final = (float)(v_scale * (double)INV_SQRT256);
   const int cfg = cfg_for_q((int)Q);
 
@@ -1725,12 +1790,19 @@ void k6v4_gather_dequant(
     double k_scale, double v_scale, int64_t seed_k, int64_t seed_v,
     c10::optional<torch::Tensor> exact_map = c10::nullopt,
     c10::optional<torch::Tensor> exact_sig = c10::nullopt,
-    c10::optional<torch::Tensor> exact_v = c10::nullopt) {
+    c10::optional<torch::Tensor> exact_v = c10::nullopt,
+    bool rotated = false) {
   int64_t num_blocks = 0, page = 0, Hkv = 0, blk_stride = 0;
   check_k6v4_cache_pair(k_cache, v_cache, "k6v4_gather_dequant", num_blocks, page, Hkv, blk_stride);
   const int64_t B = block_table.size(0);
   const int64_t total_kv = out_k.size(0);
   if (B == 0 || total_kv == 0) return;
+  TORCH_CHECK(out_k.is_cuda() && out_k.is_contiguous() && out_k.dtype() == torch::kHalf &&
+                  out_k.numel() == total_kv * Hkv * HD,
+              "k6v4_gather_dequant: out_k must be contiguous CUDA [total_kv, Hkv, 256] fp16");
+  TORCH_CHECK(out_v.is_cuda() && out_v.is_contiguous() && out_v.dtype() == torch::kHalf &&
+                  out_v.numel() == total_kv * Hkv * HD,
+              "k6v4_gather_dequant: out_v must be contiguous CUDA [total_kv, Hkv, 256] fp16");
 
   const bool use_exact = exact_map.has_value() && exact_map->defined() && exact_map->numel() > 0 &&
                          exact_sig.has_value() && exact_sig->defined() && exact_sig->numel() > 0 &&
@@ -1746,19 +1818,21 @@ void k6v4_gather_dequant(
   auto* ok_p = reinterpret_cast<__half*>(out_k.data_ptr<at::Half>());
   auto* ov_p = reinterpret_cast<__half*>(out_v.data_ptr<at::Half>());
 
+#define DISPATCH_GATHER(EX, ROT)                                                                                       \
+  k_k6v4_gather_dequant<EX, ROT><<<grid, 128, 0, st>>>(                                                                \
+      kv_p, blk_stride, (int)page, (int)num_blocks, (int)Hkv, em_ptr, es_ptr, ev_ptr,                                  \
+      block_table.data_ptr<int>(), (int)block_table.stride(0), (int)block_table.size(1),                               \
+      seq_lens.data_ptr<int>(), cu_seq_lens.data_ptr<int>(), ok_p, ov_p, (int)B, total_kv,                             \
+      (float)k_scale, (float)v_scale, (uint32_t)seed_k, (uint32_t)seed_v)
+
   if (use_exact) {
-    k_k6v4_gather_dequant<true><<<grid, 128, 0, st>>>(
-        kv_p, blk_stride, (int)page, (int)num_blocks, (int)Hkv, em_ptr, es_ptr, ev_ptr,
-        block_table.data_ptr<int>(), (int)block_table.stride(0), (int)block_table.size(1),
-        seq_lens.data_ptr<int>(), cu_seq_lens.data_ptr<int>(), ok_p, ov_p, (int)B, total_kv,
-        (float)k_scale, (float)v_scale, (uint32_t)seed_k, (uint32_t)seed_v);
+    if (rotated) DISPATCH_GATHER(true, true);
+    else DISPATCH_GATHER(true, false);
   } else {
-    k_k6v4_gather_dequant<false><<<grid, 128, 0, st>>>(
-        kv_p, blk_stride, (int)page, (int)num_blocks, (int)Hkv, em_ptr, es_ptr, ev_ptr,
-        block_table.data_ptr<int>(), (int)block_table.stride(0), (int)block_table.size(1),
-        seq_lens.data_ptr<int>(), cu_seq_lens.data_ptr<int>(), ok_p, ov_p, (int)B, total_kv,
-        (float)k_scale, (float)v_scale, (uint32_t)seed_k, (uint32_t)seed_v);
+    if (rotated) DISPATCH_GATHER(false, true);
+    else DISPATCH_GATHER(false, false);
   }
+#undef DISPATCH_GATHER
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "k6v4_gather_dequant: launch failed");
 }
 
@@ -1777,12 +1851,65 @@ void k6v4_gate_only(torch::Tensor attn_tmp, torch::Tensor qkv, torch::Tensor out
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "k6v4_gate_only: launch failed");
 }
 
+void k6v4_rot_q(torch::Tensor q_in, torch::Tensor q_out, int64_t seed_k) {
+  const int64_t M = q_in.size(0);
+  if (M == 0) return;
+  TORCH_CHECK(q_in.is_cuda() && q_in.is_contiguous() && q_in.dtype() == torch::kHalf &&
+                  q_in.numel() == M * NQ * HD,
+              "k6v4_rot_q: q_in must be contiguous CUDA [M, 6, 256] fp16");
+  TORCH_CHECK(q_out.is_cuda() && q_out.is_contiguous() && q_out.dtype() == torch::kHalf &&
+                  q_out.numel() == M * NQ * HD,
+              "k6v4_rot_q: q_out must be contiguous CUDA [M, 6, 256] fp16");
+  const at::cuda::CUDAGuard guard(q_in.device());
+  const cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  k_k6v4_rot_q<<<(unsigned)M, 192, 0, st>>>(
+      reinterpret_cast<const __half*>(q_in.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(q_out.data_ptr<at::Half>()),
+      (uint32_t)seed_k);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "k6v4_rot_q: launch failed");
+}
+
+void k6v4_unrot_gate(torch::Tensor attn_rot, torch::Tensor qkv, torch::Tensor out, int64_t seed_v) {
+  const int64_t M = qkv.size(0);
+  if (M == 0) return;
+  TORCH_CHECK(attn_rot.is_cuda() && attn_rot.is_contiguous() && attn_rot.dtype() == torch::kHalf &&
+                  attn_rot.numel() == M * NQ * HD,
+              "k6v4_unrot_gate: attn_rot must be contiguous CUDA [M, 6, 256] fp16");
+  TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dtype() == torch::kHalf &&
+                  out.numel() == M * NQ * HD,
+              "k6v4_unrot_gate: out must be contiguous CUDA [M, 6, 256] fp16");
+  TORCH_CHECK(qkv.is_cuda() && qkv.dtype() == torch::kHalf && qkv.dim() == 2 && qkv.size(1) >= 3072 &&
+                  qkv.stride(1) == 1 && (((uintptr_t)qkv.data_ptr() & 15u) == 0u) && (M <= 1 || (qkv.stride(0) & 7) == 0),
+              "k6v4_unrot_gate: qkv must be 16B-aligned [M, >=3072] fp16");
+  const at::cuda::CUDAGuard guard(qkv.device());
+  const cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  k_k6v4_unrot_gate<<<(unsigned)M, 192, 0, st>>>(
+      reinterpret_cast<const __half*>(attn_rot.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(qkv.data_ptr<at::Half>()),
+      qkv.stride(0),
+      reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+      (uint32_t)seed_v);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "k6v4_unrot_gate: launch failed");
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("init", &init, "Initialize K6V4 kernel attributes and occupancy cache");
   m.def("k6v4_splits", &k6v4_splits, "Plan resident split count S");
   m.def("k6v4_workspace", &k6v4_workspace, "Required (po, pml) workspace floats");
   m.def("k6v4_prep_write", &k6v4_prep_write, "Fused Q/K norm + M-RoPE + H_256 + K6V4 cache write (+ ExactVPool)");
   m.def("attn_k6v4_mq", &attn_k6v4_mq, "Volta sm_70 split-KV HMMA.884 TurboQuant K6V4 decode/verify attention");
-  m.def("k6v4_gather_dequant", &k6v4_gather_dequant, "Gather and dequantize K6V4 paged KV for warm/chunked prefill");
+  m.def("k6v4_gather_dequant", &k6v4_gather_dequant,
+        "Gather and dequantize K6V4 paged KV for warm/chunked prefill",
+        pybind11::arg("k_cache"), pybind11::arg("v_cache"),
+        pybind11::arg("block_table"), pybind11::arg("seq_lens"), pybind11::arg("cu_seq_lens"),
+        pybind11::arg("out_k"), pybind11::arg("out_v"),
+        pybind11::arg("k_scale"), pybind11::arg("v_scale"),
+        pybind11::arg("seed_k"), pybind11::arg("seed_v"),
+        pybind11::arg("exact_map") = c10::nullopt,
+        pybind11::arg("exact_sig") = c10::nullopt,
+        pybind11::arg("exact_v") = c10::nullopt,
+        pybind11::arg("rotated") = false);
   m.def("k6v4_gate_only", &k6v4_gate_only, "Fused sigmoid output gate from qkv");
+  m.def("k6v4_rot_q", &k6v4_rot_q, "Fused Q rotation H_256(D_K * q) for rotated-space prefill");
+  m.def("k6v4_unrot_gate", &k6v4_unrot_gate, "Fused O unrotation D_V(H_256 * o_rot) + sigmoid(gate)");
 }

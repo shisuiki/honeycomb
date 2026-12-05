@@ -219,21 +219,96 @@ class _RingAPCCheckpointPool:
         self._slot_cpu_keys: dict[int, set[int]] = {}
         self._slot_lru: OrderedDict[int, None] = OrderedDict()
 
-        # Reusable GPU staging buffer for batched prefill capture, decode gather, and H2D restore.
-        self._gpu_staging_cap = 0
-        self._gpu_staging: torch.Tensor | None = None
+        # Dedicated async D2H copy stream & bidirectional GPU-side event ordering
+        # (eliminates CPU stalls on RingAPC cold-prefill & decode stride commits).
+        self._copy_stream: torch.cuda.Stream | None = (
+            torch.cuda.Stream(device=device) if self.pin_memory else None
+        )
+        self._slot_d2h_ev: dict[int, torch.cuda.Event] = {}
+        self._slot_h2d_ev: dict[int, torch.cuda.Event] = {}
+
+        # Double-buffered GPU staging banks for batched prefill capture, plus dedicated
+        # 1-slot buffers for H2D restore and decode-step ring saves so streams never collide.
+        self._num_prefill_banks = 2
+        self._prefill_banks: list[torch.Tensor | None] = [None] * self._num_prefill_banks
+        self._prefill_bank_caps: list[int] = [0] * self._num_prefill_banks
+        self._prefill_bank_ev: list[torch.cuda.Event | None] = [None] * self._num_prefill_banks
+        self._cur_bank: int = 0
+        self._restore_staging: torch.Tensor | None = None
+        self._decode_save_staging: torch.Tensor | None = None
+        self._decode_save_ev: torch.cuda.Event | None = None
+
+        # Pre-allocate initial pinned-host chunk(s) at startup (~180 MiB host RAM, 0 B VRAM)
+        # so the first long cold prefill never pays a ~40-60 ms synchronous cudaHostAlloc stall.
+        if self.pin_memory and self.max_slots > 0:
+            init_chunks = min(2, (self.max_slots + RING_APC_CHUNK_SLOTS - 1) // RING_APC_CHUNK_SLOTS)
+            for _ in range(init_chunks):
+                self._grow_pinned_chunk()
+
+    def _grow_pinned_chunk(self) -> None:
+        chunk_n = min(RING_APC_CHUNK_SLOTS, self.max_slots - self._allocated)
+        if chunk_n <= 0:
+            return
+        chunk = torch.empty(
+            (chunk_n, self.num_layers, 3, self.num_kv_heads, self.raw_head_size),
+            dtype=self.dtype,
+            device="cpu",
+            pin_memory=self.pin_memory,
+        )
+        self._chunks.append(chunk)
+        base = self._allocated
+        self._allocated += chunk_n
+        self._free_slots.extend(range(base + chunk_n - 1, base - 1, -1))
+
+    def acquire_prefill_staging(self, count: int) -> tuple[int, torch.Tensor]:
+        """Select the next GPU prefill staging bank and order compute behind its prior async D2H."""
+        b = self._cur_bank
+        ev = self._prefill_bank_ev[b]
+        if ev is not None and self.pin_memory:
+            torch.cuda.current_stream(self.device).wait_event(ev)
+        bank = self._prefill_banks[b]
+        if bank is None or count > self._prefill_bank_caps[b]:
+            if ev is not None and self.pin_memory:
+                ev.synchronize()
+                self._prefill_bank_ev[b] = None
+            new_cap = max(16, count)
+            bank = torch.empty(
+                (new_cap, self.num_layers, 3, self.num_kv_heads, self.raw_head_size),
+                dtype=self.dtype,
+                device=self.device,
+            )
+            self._prefill_banks[b] = bank
+            self._prefill_bank_caps[b] = new_cap
+        return b, bank
+
+    def ensure_restore_staging(self) -> torch.Tensor:
+        if self._restore_staging is None:
+            self._restore_staging = torch.empty(
+                (1, self.num_layers, 3, self.num_kv_heads, self.raw_head_size),
+                dtype=self.dtype,
+                device=self.device,
+            )
+        return self._restore_staging
+
+    def ensure_decode_save_staging(self) -> torch.Tensor:
+        if self._decode_save_ev is not None and self.pin_memory:
+            torch.cuda.current_stream(self.device).wait_event(self._decode_save_ev)
+        if self._decode_save_staging is None:
+            self._decode_save_staging = torch.empty(
+                (1, self.num_layers, 3, self.num_kv_heads, self.raw_head_size),
+                dtype=self.dtype,
+                device=self.device,
+            )
+        return self._decode_save_staging
 
     def ensure_gpu_staging(self, count: int) -> torch.Tensor:
-        if count <= self._gpu_staging_cap and self._gpu_staging is not None:
-            return self._gpu_staging
-        new_cap = max(8, count)
-        self._gpu_staging = torch.empty(
-            (new_cap, self.num_layers, 3, self.num_kv_heads, self.raw_head_size),
-            dtype=self.dtype,
-            device=self.device,
-        )
-        self._gpu_staging_cap = new_cap
-        return self._gpu_staging
+        """Backward-compatible helper returning the active prefill staging bank."""
+        _, bank = self.acquire_prefill_staging(count)
+        return bank
+
+    def synchronize(self) -> None:
+        if self._copy_stream is not None:
+            self._copy_stream.synchronize()
 
     def _slot_tensor(self, slot: int) -> torch.Tensor:
         c_idx = slot // RING_APC_CHUNK_SLOTS
@@ -264,22 +339,10 @@ class _RingAPCCheckpointPool:
             self._release_if_unreferenced(old)
 
     def _alloc_fresh_slot(self) -> int:
+        if not self._free_slots and self._allocated < self.max_slots:
+            self._grow_pinned_chunk()
         if self._free_slots:
             return self._free_slots.pop()
-        if self._allocated < self.max_slots:
-            chunk_n = min(RING_APC_CHUNK_SLOTS, self.max_slots - self._allocated)
-            chunk = torch.empty(
-                (chunk_n, self.num_layers, 3, self.num_kv_heads, self.raw_head_size),
-                dtype=self.dtype,
-                pin_memory=self.pin_memory,
-            )
-            self._chunks.append(chunk)
-            base = self._allocated
-            self._allocated += chunk_n
-            slot = base
-            if chunk_n > 1:
-                self._free_slots.extend(range(base + chunk_n - 1, base, -1))
-            return slot
         # Evict oldest slot in LRU order and detach all GPU/CPU keys referencing it.
         slot, _ = self._slot_lru.popitem(last=False)
         for gid in self._slot_gpu_keys.pop(slot, ()):
@@ -311,9 +374,30 @@ class _RingAPCCheckpointPool:
         if slot is None:
             return None
         self._slot_lru.move_to_end(slot)
+        ev = self._slot_d2h_ev.get(slot)
+        if ev is not None:
+            ev.synchronize()
         return self._slot_tensor(slot)
 
-    def put_from_gpu(self, block_id: int, gpu_tensor: torch.Tensor) -> None:
+    def get_for_h2d(self, block_id: int) -> tuple[int, torch.Tensor] | None:
+        """Return `(slot, pinned_cpu_tensor)` ordered on the compute stream (zero CPU sync)."""
+        slot = self._gpu_to_slot.get(block_id)
+        if slot is None:
+            return None
+        self._slot_lru.move_to_end(slot)
+        ev = self._slot_d2h_ev.get(slot)
+        if ev is not None and self.pin_memory:
+            torch.cuda.current_stream(self.device).wait_event(ev)
+        return slot, self._slot_tensor(slot)
+
+    def mark_slot_h2d_used(self, slot: int) -> None:
+        if not self.pin_memory:
+            return
+        ev = torch.cuda.Event()
+        ev.record(torch.cuda.current_stream(self.device))
+        self._slot_h2d_ev[slot] = ev
+
+    def _resolve_writable_slot(self, block_id: int) -> int:
         # Reuse the current slot in-place ONLY if exclusively owned by `block_id`.
         cur = self._gpu_to_slot.get(block_id)
         if (
@@ -323,13 +407,69 @@ class _RingAPCCheckpointPool:
         ):
             slot = cur
             self._slot_lru.move_to_end(slot)
-        else:
-            self._detach_gpu(block_id)
-            slot = self._alloc_fresh_slot()
-            self._attach_gpu(block_id, slot)
-        # Blocking D2H only when committing checkpoints (stride crossings are rare;
-        # ~0.12 ms per 1.4 MiB checkpoint) so staging buffer is immediately safe to reuse.
+            return slot
+        self._detach_gpu(block_id)
+        slot = self._alloc_fresh_slot()
+        self._attach_gpu(block_id, slot)
+        return slot
+
+    def put_from_gpu(self, block_id: int, gpu_tensor: torch.Tensor) -> None:
+        """Synchronous single-slot D2H commit (used only by fallback/tests)."""
+        slot = self._resolve_writable_slot(block_id)
+        self._slot_d2h_ev.pop(slot, None)
+        self._slot_h2d_ev.pop(slot, None)
         self._slot_tensor(slot).copy_(gpu_tensor, non_blocking=False)
+
+    def put_prefill_bank_async(self, phys_ids: list[int], bank_idx: int) -> None:
+        """Asynchronously commit a batched prefill staging bank to pinned RAM on `_copy_stream`."""
+        bank = self._prefill_banks[bank_idx]
+        assert bank is not None
+        if not self.pin_memory or self._copy_stream is None:
+            for idx, pid in enumerate(phys_ids):
+                self.put_from_gpu(pid, bank[idx])
+            return
+        slots = [self._resolve_writable_slot(pid) for pid in phys_ids]
+        compute_stream = torch.cuda.current_stream(self.device)
+        fwd_ev = torch.cuda.Event()
+        fwd_ev.record(compute_stream)
+        cs = self._copy_stream
+        cs.wait_event(fwd_ev)
+        for slot in slots:
+            h2d_ev = self._slot_h2d_ev.pop(slot, None)
+            if h2d_ev is not None:
+                cs.wait_event(h2d_ev)
+        with torch.cuda.stream(cs):
+            for idx, slot in enumerate(slots):
+                self._slot_tensor(slot).copy_(bank[idx], non_blocking=True)
+            d2h_ev = torch.cuda.Event()
+            d2h_ev.record(cs)
+        self._prefill_bank_ev[bank_idx] = d2h_ev
+        for slot in slots:
+            self._slot_d2h_ev[slot] = d2h_ev
+        self._cur_bank = (bank_idx + 1) % self._num_prefill_banks
+
+    def put_decode_staging_async(self, phys_id: int) -> None:
+        """Asynchronously commit the 1-slot decode save buffer to pinned RAM on `_copy_stream`."""
+        staging = self._decode_save_staging
+        assert staging is not None
+        if not self.pin_memory or self._copy_stream is None:
+            self.put_from_gpu(phys_id, staging[0])
+            return
+        slot = self._resolve_writable_slot(phys_id)
+        compute_stream = torch.cuda.current_stream(self.device)
+        fwd_ev = torch.cuda.Event()
+        fwd_ev.record(compute_stream)
+        cs = self._copy_stream
+        cs.wait_event(fwd_ev)
+        h2d_ev = self._slot_h2d_ev.pop(slot, None)
+        if h2d_ev is not None:
+            cs.wait_event(h2d_ev)
+        with torch.cuda.stream(cs):
+            self._slot_tensor(slot).copy_(staging[0], non_blocking=True)
+            d2h_ev = torch.cuda.Event()
+            d2h_ev.record(cs)
+        self._decode_save_ev = d2h_ev
+        self._slot_d2h_ev[slot] = d2h_ev
 
     def bind_gpu_to_cpu(self, gpu_block_id: int, cpu_block_id: int) -> bool:
         """Zero-copy alias: attach a CPU offload block ID to the same pinned slot as `gpu_block_id`."""
@@ -389,8 +529,15 @@ class _RingConvRuntime:
         self.slot_mapping_buf = torch.full(
             (max_num_tokens,), -1, dtype=torch.int64, device=device
         )
-        self.tail_src_toks = torch.zeros(max_num_seqs * 3, dtype=torch.int32, device=device)
-        self.tail_req_slots = torch.zeros(max_num_seqs * 3, dtype=torch.int32, device=device)
+        self._tail_meta_gpu = torch.zeros((2, max_num_seqs * 3), dtype=torch.int32, device=device)
+        self._tail_meta_cpu = torch.zeros(
+            (2, max_num_seqs * 3),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=(device.type == "cuda"),
+        )
+        self.tail_src_toks = self._tail_meta_gpu[0]
+        self.tail_req_slots = self._tail_meta_gpu[1]
         self.current_meta: InklingSconvMetadata | None = None
 
         # RingAPC state (active only when `apc_enabled=True`)
@@ -408,11 +555,14 @@ class _RingConvRuntime:
 
         # Per-step checkpoint capture plans (drained in `commit_step()` right after forward)
         self._ckpt_meta_cap = 0
+        self._ckpt_meta_gpu: torch.Tensor | None = None
+        self._ckpt_meta_cpu: torch.Tensor | None = None
         self._ckpt_b_pos: torch.Tensor | None = None
         self._ckpt_qstart: torch.Tensor | None = None
         self._ckpt_start_pos: torch.Tensor | None = None
         self._ckpt_req_slots: torch.Tensor | None = None
         self._prefill_ckpt_blocks: list[int] = []
+        self._prefill_ckpt_bank: int = -1
         self._post_ring_saves: list[tuple[int, int, int]] = []  # (req_slot, b_pos, phys_block_id)
         # Deferred (gpu_block_id, cpu_block_id) binds requested by OffloadingWorker.transfer_async
         # during execute_model() before commit_step() flushes newly captured checkpoints into _apc_pool.
@@ -479,13 +629,20 @@ class _RingConvRuntime:
         return self._apc_pool
 
     def _ensure_ckpt_meta_bufs(self, count: int) -> None:
-        if count <= self._ckpt_meta_cap and self._ckpt_b_pos is not None:
+        if count <= self._ckpt_meta_cap and self._ckpt_meta_gpu is not None:
             return
-        new_cap = max(8, count)
-        self._ckpt_b_pos = torch.zeros(new_cap, dtype=torch.int32, device=self.device)
-        self._ckpt_qstart = torch.zeros(new_cap, dtype=torch.int32, device=self.device)
-        self._ckpt_start_pos = torch.zeros(new_cap, dtype=torch.int32, device=self.device)
-        self._ckpt_req_slots = torch.zeros(new_cap, dtype=torch.int32, device=self.device)
+        new_cap = max(16, count)
+        self._ckpt_meta_gpu = torch.zeros((4, new_cap), dtype=torch.int32, device=self.device)
+        self._ckpt_meta_cpu = torch.zeros(
+            (4, new_cap),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=(self.device.type == "cuda"),
+        )
+        self._ckpt_b_pos = self._ckpt_meta_gpu[0]
+        self._ckpt_qstart = self._ckpt_meta_gpu[1]
+        self._ckpt_start_pos = self._ckpt_meta_gpu[2]
+        self._ckpt_req_slots = self._ckpt_meta_gpu[3]
         self._ckpt_meta_cap = new_cap
 
     def _restore_slot_checkpoint(
@@ -495,15 +652,17 @@ class _RingConvRuntime:
         start_pos: int,
         phys_block_id: int,
     ) -> None:
-        cpu_ckpt = pool.get(phys_block_id)
-        if cpu_ckpt is None:
+        res = pool.get_for_h2d(phys_block_id)
+        if res is None:
             raise RuntimeError(
                 f"Inkling2 RingAPC missing conv checkpoint for anchor phys_block_id={phys_block_id} "
                 f"(start_pos={start_pos}, req_slot={req_slot}, pool_size={len(pool)}). "
                 "Increase INKLING_RING_APC_MAX_SLOTS or verify EngineCore/Worker stride alignment."
             )
-        staging = pool.ensure_gpu_staging(1)
+        slot, cpu_ckpt = res
+        staging = pool.ensure_restore_staging()
         staging[0].copy_(cpu_ckpt, non_blocking=True)
+        pool.mark_slot_h2d_used(slot)
         # Copy 3 tokens [start_pos - 3, start_pos - 2, start_pos - 1] into ring slots
         r0 = (start_pos - 3) & (RING_CONV_SLOTS - 1)
         r1 = (start_pos - 2) & (RING_CONV_SLOTS - 1)
@@ -561,8 +720,20 @@ class _RingConvRuntime:
             max_inplace_len=RING_MAX_INPLACE_LEN,
         )
 
+        # Pre-warm pinned RingAPC host chunks during early eager profile/warmup steps
+        # (outside CUDA graph capture) so the first cold prefill never pays cudaHostAlloc.
+        if (
+            self.apc_enabled
+            and self._apc_pool is None
+            and not for_capture
+            and kv_cache_config is not None
+            and (self.device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+        ):
+            self._ensure_apc_ready(kv_cache_config)
+
         # Reset per-step RingAPC capture plans
         self._prefill_ckpt_blocks.clear()
+        self._prefill_ckpt_bank = -1
         self._post_ring_saves.clear()
         self._pending_gpu_to_cpu_binds.clear()
         ckpt_staging: torch.Tensor | None = None
@@ -575,22 +746,18 @@ class _RingConvRuntime:
             idx_np = input_batch.idx_mapping_np
 
             if int(sched.max()) > RING_MAX_INPLACE_LEN:
-                src_list: list[int] = []
-                slot_list: list[int] = []
+                tail_np = self._tail_meta_cpu.numpy()
                 for r in range(num_reqs):
                     if int(sched[r]) > RING_MAX_INPLACE_LEN:
                         qend = int(qsl_np[r + 1])
                         rslot = int(idx_np[r])
                         for tok in range(qend - 3, qend):
-                            src_list.append(tok)
-                            slot_list.append(rslot)
-                num_tail = len(src_list)
+                            tail_np[0, num_tail] = tok
+                            tail_np[1, num_tail] = rslot
+                            num_tail += 1
                 if num_tail > 0:
-                    self.tail_src_toks[:num_tail].copy_(
-                        torch.tensor(src_list, dtype=torch.int32), non_blocking=True
-                    )
-                    self.tail_req_slots[:num_tail].copy_(
-                        torch.tensor(slot_list, dtype=torch.int32), non_blocking=True
+                    self._tail_meta_gpu[:, :num_tail].copy_(
+                        self._tail_meta_cpu[:, :num_tail], non_blocking=True
                     )
 
             # RingAPC: restore checkpoints for prefix-hit requests & plan stride captures.
@@ -602,6 +769,12 @@ class _RingConvRuntime:
                 pool = self._ensure_apc_ready(kv_cache_config)
                 if pool is not None and self._anchor_gid is not None:
                     anchor_bt = block_tables[self._anchor_gid]
+                    bt_cpu_all = getattr(input_batch, "_block_tables_cpu", None)
+                    anchor_bt_cpu = (
+                        bt_cpu_all[self._anchor_gid]
+                        if bt_cpu_all is not None and self._anchor_gid < len(bt_cpu_all)
+                        else None
+                    )
                     anchor_bs = self._anchor_bs
                     stride = self._stride
                     req_ids = input_batch.req_ids
@@ -642,7 +815,11 @@ class _RingConvRuntime:
                                     f"got start={start} for req_id={rid}"
                                 )
                             blk_idx = (start // anchor_bs) - 1
-                            phys_id = int(anchor_bt[r, blk_idx].item())
+                            phys_id = (
+                                int(anchor_bt_cpu[r, blk_idx])
+                                if anchor_bt_cpu is not None
+                                else int(anchor_bt[r, blk_idx].item())
+                            )
                             self._restore_slot_checkpoint(pool, rslot, start, phys_id)
 
                         self._slot_req_id[rslot] = rid
@@ -658,7 +835,12 @@ class _RingConvRuntime:
                                 start - prev_b_pos <= RING_MAX_INPLACE_LEN
                                 and end <= prev_b_pos + (RING_CONV_SLOTS - 2)
                             ):
-                                prev_phys_id = int(anchor_bt[r, prev_b_pos // anchor_bs].item())
+                                prev_blk = prev_b_pos // anchor_bs
+                                prev_phys_id = (
+                                    int(anchor_bt_cpu[r, prev_blk])
+                                    if anchor_bt_cpu is not None
+                                    else int(anchor_bt[r, prev_blk].item())
+                                )
                                 self._post_ring_saves.append((rslot, prev_b_pos, prev_phys_id))
 
                         first_k = (start // stride) + 1
@@ -666,7 +848,12 @@ class _RingConvRuntime:
                         if b_pos < end:
                             qstart = int(qsl_np[r])
                             while b_pos < end:
-                                phys_id = int(anchor_bt[r, b_pos // anchor_bs].item())
+                                blk_i = b_pos // anchor_bs
+                                phys_id = (
+                                    int(anchor_bt_cpu[r, blk_i])
+                                    if anchor_bt_cpu is not None
+                                    else int(anchor_bt[r, blk_i].item())
+                                )
                                 if rlen <= RING_MAX_INPLACE_LEN:
                                     self._post_ring_saves.append((rslot, b_pos, phys_id))
                                 else:
@@ -680,22 +867,18 @@ class _RingConvRuntime:
                     num_ckpt_writes = len(self._prefill_ckpt_blocks)
                     if num_ckpt_writes > 0:
                         self._ensure_ckpt_meta_bufs(num_ckpt_writes)
-                        ckpt_staging = pool.ensure_gpu_staging(num_ckpt_writes)
-                        assert self._ckpt_b_pos is not None
-                        assert self._ckpt_qstart is not None
-                        assert self._ckpt_start_pos is not None
-                        assert self._ckpt_req_slots is not None
-                        self._ckpt_b_pos[:num_ckpt_writes].copy_(
-                            torch.tensor(pf_b_pos, dtype=torch.int32), non_blocking=True
+                        self._prefill_ckpt_bank, ckpt_staging = pool.acquire_prefill_staging(
+                            num_ckpt_writes
                         )
-                        self._ckpt_qstart[:num_ckpt_writes].copy_(
-                            torch.tensor(pf_qstart, dtype=torch.int32), non_blocking=True
-                        )
-                        self._ckpt_start_pos[:num_ckpt_writes].copy_(
-                            torch.tensor(pf_start_pos, dtype=torch.int32), non_blocking=True
-                        )
-                        self._ckpt_req_slots[:num_ckpt_writes].copy_(
-                            torch.tensor(pf_req_slots, dtype=torch.int32), non_blocking=True
+                        assert self._ckpt_meta_gpu is not None
+                        assert self._ckpt_meta_cpu is not None
+                        meta_np = self._ckpt_meta_cpu.numpy()
+                        meta_np[0, :num_ckpt_writes] = pf_b_pos
+                        meta_np[1, :num_ckpt_writes] = pf_qstart
+                        meta_np[2, :num_ckpt_writes] = pf_start_pos
+                        meta_np[3, :num_ckpt_writes] = pf_req_slots
+                        self._ckpt_meta_gpu[:, :num_ckpt_writes].copy_(
+                            self._ckpt_meta_cpu[:, :num_ckpt_writes], non_blocking=True
                         )
 
         self.current_meta = InklingSconvMetadata(
@@ -716,6 +899,7 @@ class _RingConvRuntime:
 
     def discard_pending(self) -> None:
         self._prefill_ckpt_blocks.clear()
+        self._prefill_ckpt_bank = -1
         self._post_ring_saves.clear()
         self._pending_gpu_to_cpu_binds.clear()
 
@@ -728,25 +912,27 @@ class _RingConvRuntime:
         self._pending_gpu_to_cpu_binds.append((gpu_block_id, cpu_block_id))
 
     def commit_step(self) -> None:
-        """Persist planned stride checkpoints to pinned host RAM right after forward/graph replay."""
+        """Asynchronously persist planned stride checkpoints to pinned host RAM after forward."""
         pool = self._apc_pool
         if pool is None:
             self._prefill_ckpt_blocks.clear()
+            self._prefill_ckpt_bank = -1
             self._post_ring_saves.clear()
             self._pending_gpu_to_cpu_binds.clear()
             return
 
-        # 1. Commit checkpoints captured in-flight during eager long prefill.
+        # 1. Commit checkpoints captured in-flight during eager long prefill (async D2H stream).
         if self._prefill_ckpt_blocks:
-            staging = pool.ensure_gpu_staging(len(self._prefill_ckpt_blocks))
-            for idx, phys_id in enumerate(self._prefill_ckpt_blocks):
-                pool.put_from_gpu(phys_id, staging[idx])
+            bank_idx = self._prefill_ckpt_bank
+            if bank_idx >= 0:
+                pool.put_prefill_bank_async(self._prefill_ckpt_blocks, bank_idx)
             self._prefill_ckpt_blocks.clear()
+            self._prefill_ckpt_bank = -1
 
         # 2. Commit checkpoints written in-place to ring buffers during decode / short prefill.
         if self._post_ring_saves:
-            staging = pool.ensure_gpu_staging(1)
             for req_slot, b_pos, phys_id in self._post_ring_saves:
+                staging = pool.ensure_decode_save_staging()
                 r0 = (b_pos - 2) & (RING_CONV_SLOTS - 1)
                 r1 = (b_pos - 1) & (RING_CONV_SLOTS - 1)
                 r2 = b_pos & (RING_CONV_SLOTS - 1)
@@ -762,7 +948,7 @@ class _RingConvRuntime:
                         src_cache = layer.kv_cache[req_slot]
                         for t_i, r_slot in enumerate(ring_idx):
                             staging[0, l_idx, t_i].copy_(src_cache[:, r_slot, :])
-                pool.put_from_gpu(phys_id, staging[0])
+                pool.put_decode_staging_async(phys_id)
             self._post_ring_saves.clear()
 
         # 3. Flush GPU -> CPU offload bindings that fired inside execute_model() before commit_step().

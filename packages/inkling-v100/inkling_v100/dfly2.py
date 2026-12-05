@@ -64,6 +64,9 @@ from .ops.dfly2_ops_cuda import (
     plan_dfly2_splits,
     preallocate_dfly2_workspace,
 )
+from .ops.dfly2_screen_cuda import build_screen_codes, load_dfly2_screen_ext
+from .ops.dfly2_w4_cuda import load_dfly2_w4_ext
+from .ops.tp4_dp_cuda import dp_handles, dp_ready, init_tp4_dp, load_tp4_dp_ext
 from .ops.dspark_markov import (
     pick_pack,
     shard_argmax,
@@ -106,33 +109,54 @@ _SEEN: set = set()
 
 
 class _DFly2Linear(nn.Module):
-    """Per-channel FP8 QPN8 (default) or FP16 linear layer with CUDA-graph-safe `forward_into`."""
+    """W4-g32 (default V2), FP8 QPN8, or FP16 linear layer with CUDA-graph-safe fused epilogues."""
 
     def __init__(
         self,
         weight_cpu: torch.Tensor,
         device: torch.device,
-        use_fp8: bool,
+        mode: str = "w4",
+        gated: bool = False,
     ) -> None:
         super().__init__()
         self.out_features = int(weight_cpu.shape[0])
         self.in_features = int(weight_cpu.shape[1])
-        self.use_fp8 = bool(use_fp8 and (self.in_features % 32 == 0))
-        if self.use_fp8:
-            wf = weight_cpu.to(device=device, dtype=torch.float32)
-            sc = (wf.abs().amax(dim=1) / 448.0).clamp_min(1e-12)
-            w8 = (wf / sc[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-            codes, s16, s32, _n_pad, n_out = prepare_qpn8_weight(w8, sc, pad_align=64)
-            self.register_buffer("codes", codes, persistent=False)
-            self.register_buffer("s16", s16, persistent=False)
-            self.register_buffer("s32", s32, persistent=False)
-            self._n_out = n_out
-            self.register_buffer("weight_t", None, persistent=False)
+        self.gated = bool(gated)
+        if mode == "w4" and self.in_features % 32 == 0 and (not gated or self.out_features % 64 == 0):
+            self.mode = "w4"
+        elif mode == "fp8" and self.in_features % 32 == 0:
+            self.mode = "fp8"
         else:
+            self.mode = "fp16"
+
+        self._n_pad = ((self.out_features + 63) // 64) * 64
+        self._n_out = self.out_features
+
+        if self.mode == "w4":
+            w16 = weight_cpu.to(device=device, dtype=torch.float16).contiguous()
+            w4 = load_dfly2_w4_ext().prepack_w4(w16, gated=self.gated)
+            self.register_buffer("w4", w4, persistent=False)
             self.register_buffer("codes", None, persistent=False)
             self.register_buffer("s16", None, persistent=False)
             self.register_buffer("s32", None, persistent=False)
-            self._n_out = self.out_features
+            self.register_buffer("weight_t", None, persistent=False)
+        elif self.mode == "fp8":
+            wf = weight_cpu.to(device=device, dtype=torch.float32)
+            sc = (wf.abs().amax(dim=1) / 448.0).clamp_min(1e-12)
+            w8 = (wf / sc[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            codes, s16, s32, n_pad, n_out = prepare_qpn8_weight(w8, sc, pad_align=64)
+            self.register_buffer("w4", None, persistent=False)
+            self.register_buffer("codes", codes, persistent=False)
+            self.register_buffer("s16", s16, persistent=False)
+            self.register_buffer("s32", s32, persistent=False)
+            self._n_pad = n_pad
+            self._n_out = n_out
+            self.register_buffer("weight_t", None, persistent=False)
+        else:
+            self.register_buffer("w4", None, persistent=False)
+            self.register_buffer("codes", None, persistent=False)
+            self.register_buffer("s16", None, persistent=False)
+            self.register_buffer("s32", None, persistent=False)
             self.register_buffer(
                 "weight_t",
                 weight_cpu.to(device=device, dtype=torch.float16).t().contiguous(),
@@ -142,12 +166,50 @@ class _DFly2Linear(nn.Module):
     def forward_into(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         if x.shape[0] == 0:
             return out
-        if self.use_fp8:
-            return fp8_qpn8_linear(
-                x, self.codes, self.s16, self.s32, self._n_out, out=out
-            )
-        torch.mm(x, self.weight_t, out=out)
+        if self.mode == "w4":
+            load_dfly2_w4_ext().w4_linear(x, self.w4, out, self._n_pad)
+            return out
+        if self.mode == "fp8":
+            dst = out if out.shape[1] == self._n_out else out[:, : self._n_out]
+            if dst.is_contiguous():
+                fp8_qpn8_linear(x, self.codes, self.s16, self.s32, self._n_out, out=dst)
+            else:
+                tmp = fp8_qpn8_linear(x, self.codes, self.s16, self.s32, self._n_out)
+                dst.copy_(tmp)
+            return out
+        dst = out if out.shape[1] == self.out_features else out[:, : self.out_features]
+        if dst.is_contiguous():
+            torch.mm(x, self.weight_t, out=dst)
+        else:
+            dst.copy_(torch.mm(x, self.weight_t))
         return out
+
+    def forward_add_into(self, x: torch.Tensor, bias_mat: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return out
+        if self.mode == "w4":
+            load_dfly2_w4_ext().w4_linear_add(x, self.w4, bias_mat, out, self._n_pad)
+            return out
+        self.forward_into(x, out)
+        out[:, : self.out_features].add_(bias_mat[:, : self.out_features])
+        return out
+
+    def forward_gated_into(self, x: torch.Tensor, out: torch.Tensor, gu_scratch: torch.Tensor | None = None) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return out
+        if self.mode == "w4" and self.gated:
+            load_dfly2_w4_ext().w4_linear_gated(x, self.w4, out, self._n_pad)
+            return out
+        assert gu_scratch is not None
+        self.forward_into(x, gu_scratch)
+        out.copy_(silu_and_mul(gu_scratch))
+        return out
+
+    def forward_dp(self, x: torch.Tensor) -> None:
+        if x.shape[0] == 0:
+            return
+        assert self.mode == "w4"
+        load_dfly2_w4_ext().w4_linear_dp(x, self.w4, self._n_pad, *dp_handles())
 
 
 class _DFly2BackboneLayer(nn.Module):
@@ -184,7 +246,7 @@ class _DFly2BackboneLayer(nn.Module):
 
 
 class Inkling2DFly2DraftModel(nn.Module):
-    """TP4 Volta sm_70 Inkling-2-Mini DFly2-KV draft model (0 B draft KV, 0 B conv state)."""
+    """TP4 Volta sm_70 Inkling-2-Mini DFly2-KV V2 draft model (0 B draft KV, ~35 MB W4 weights)."""
 
     def __init__(
         self,
@@ -192,6 +254,7 @@ class Inkling2DFly2DraftModel(nn.Module):
         device: torch.device,
         tp_rank: int,
         tp_size: int,
+        use_w4: bool = True,
         use_fp8: bool = False,
         stage_c_fp8: bool = True,
     ) -> None:
@@ -200,8 +263,9 @@ class Inkling2DFly2DraftModel(nn.Module):
         self.device = device
         self.tp_rank = tp_rank
         self.tp_size = tp_size
-        self.use_fp8 = use_fp8
-        self.stage_c_fp8 = bool(stage_c_fp8 or use_fp8)
+        self.use_w4 = bool(use_w4)
+        self.bb_mode = "w4" if self.use_w4 else ("fp8" if use_fp8 else "fp16")
+        self.sc_mode = "w4" if self.use_w4 else ("fp8" if (stage_c_fp8 or use_fp8) else "fp16")
 
         p = Path(ckpt)
         st_path = (p / "model.safetensors") if p.is_dir() else p
@@ -214,7 +278,9 @@ class Inkling2DFly2DraftModel(nn.Module):
         self.soft_cap = float(cfg.get("final_logit_softcapping", 30.0))
         assert self.block_size == BLK, f"Expected block_size={BLK}, got {self.block_size}"
 
-        if use_fp8 or self.stage_c_fp8:
+        if self.use_w4:
+            load_dfly2_w4_ext()
+        if self.bb_mode == "fp8" or self.sc_mode == "fp8":
             load_fp8_dense_ext()
             preallocate_fp8_dequant_ws(device, 4608 * 2560)
 
@@ -233,7 +299,7 @@ class Inkling2DFly2DraftModel(nn.Module):
         self.register_buffer("mtp_hnorm", _buf("mtp_fusion.hnorm.weight"), persistent=False)
         self.register_buffer("mtp_gate", _buf("mtp_fusion.gate"), persistent=False)
         eh_w = sd["mtp_fusion.eh_proj.weight"][:, r * 1152 : (r + 1) * 1152].contiguous()
-        self.eh_proj = _DFly2Linear(eh_w, device, use_fp8)
+        self.eh_proj = _DFly2Linear(eh_w, device, mode=self.bb_mode)
 
         # Stage B: 3 backbone layers (sink_proj merged into qrgkv_proj -> [2150, 2304])
         layers = []
@@ -246,16 +312,21 @@ class Inkling2DFly2DraftModel(nn.Module):
             wv = sd[f"{pfx}.self_attn.wv_dv.weight"][r * 256 : (r + 1) * 256]
             ws = sd[f"{pfx}.self_attn.attn_sink_proj.weight"][r * HQ_L : (r + 1) * HQ_L]
             qrgkv_w = torch.cat([wq, wr, wg, wk, wv, ws], dim=0).contiguous()  # [2150, 2304]
-            qrgkv_proj = _DFly2Linear(qrgkv_w, device, use_fp8)
+            qrgkv_proj = _DFly2Linear(qrgkv_w, device, mode=self.bb_mode)
 
             wo_w = sd[f"{pfx}.self_attn.wo_ud.weight"][:, r * 768 : (r + 1) * 768].contiguous()
-            wo_ud = _DFly2Linear(wo_w, device, use_fp8)
+            wo_ud = _DFly2Linear(wo_w, device, mode=self.bb_mode)
 
             mg = sd[f"{pfx}.mlp.gate_proj.weight"][r * I_LOCAL : (r + 1) * I_LOCAL]
             mu = sd[f"{pfx}.mlp.up_proj.weight"][r * I_LOCAL : (r + 1) * I_LOCAL]
-            gate_up_proj = _DFly2Linear(torch.cat([mg, mu], dim=0).contiguous(), device, use_fp8)
+            gate_up_proj = _DFly2Linear(
+                torch.cat([mg, mu], dim=0).contiguous(),
+                device,
+                mode=self.bb_mode,
+                gated=(self.bb_mode == "w4"),
+            )
             md = sd[f"{pfx}.mlp.down_proj.weight"][:, r * I_LOCAL : (r + 1) * I_LOCAL].contiguous()
-            down_proj = _DFly2Linear(md, device, use_fp8)
+            down_proj = _DFly2Linear(md, device, mode=self.bb_mode)
 
             layers.append(
                 _DFly2BackboneLayer(
@@ -320,20 +391,18 @@ class Inkling2DFly2DraftModel(nn.Module):
         hc_k = sd["hidden_correction.attention.k_blk_proj.weight"][r * 256 : (r + 1) * 256]
         hc_v = sd["hidden_correction.attention.v_blk_proj.weight"][r * 256 : (r + 1) * 256]
         hc_bg = sd["hidden_correction.attention.block_gate.weight"][r * HQ_L : (r + 1) * HQ_L]
-        # Merged [576 + 576 + 768 + 96 + 256 + 256 + 6 = 2534, 4608]
-        self.hc_mega_proj = _DFly2Linear(
-            torch.cat([hc_g, hc_u, hc_q, hc_r, hc_k, hc_v, hc_bg], dim=0).contiguous(),
-            device,
-            self.stage_c_fp8,
-        )
+        # Split [2534, 4608] -> hoisted W_mega_h [2534, 2304] + in-loop W_mega_e [2534, 2304]
+        hc_mega_w = torch.cat([hc_g, hc_u, hc_q, hc_r, hc_k, hc_v, hc_bg], dim=0)
+        self.hc_mega_h = _DFly2Linear(hc_mega_w[:, :H_DIM].contiguous(), device, mode=self.sc_mode)
+        self.hc_mega_e = _DFly2Linear(hc_mega_w[:, H_DIM:].contiguous(), device, mode=self.sc_mode)
         self.hc_kv0_proj = _DFly2Linear(
-            torch.cat([hc_k, hc_v], dim=0).contiguous(), device, self.stage_c_fp8
+            torch.cat([hc_k, hc_v], dim=0).contiguous(), device, mode=self.sc_mode
         )
         # Merged [2304, 576 + 768 = 1344] replaces hc_down_proj + hc_o_proj + add_!
         hc_down_w = sd["hidden_correction.down_proj.weight"][:, r * HC_I_LOCAL : (r + 1) * HC_I_LOCAL]
         hc_o_w = sd["hidden_correction.attention.o_proj.weight"][:, r * 768 : (r + 1) * 768]
         self.hc_out_proj = _DFly2Linear(
-            torch.cat([hc_down_w, hc_o_w], dim=1).contiguous(), device, self.stage_c_fp8
+            torch.cat([hc_down_w, hc_o_w], dim=1).contiguous(), device, mode=self.sc_mode
         )
 
         del sd
@@ -342,8 +411,8 @@ class Inkling2DFly2DraftModel(nn.Module):
             log.info(
                 "inkling_v100.dfly2: loaded %s (bb=%s, stage_c=%s, kv_layers=%s, %.1f MB/GPU TP4, 0 B draft KV)",
                 st_path.name,
-                "fp8_qpn8" if use_fp8 else "fp16",
-                "fp8_qpn8" if self.stage_c_fp8 else "fp16",
+                self.bb_mode,
+                self.sc_mode,
                 self.target_kv_layers,
                 nbytes / 1e6,
             )
@@ -359,7 +428,10 @@ def _resolve_ckpt_path(vllm_config: VllmConfig) -> str:
 
 
 class Inkling2DFly2Speculator(BaseSpeculator):
-    """1Cat-vLLM V2 BaseSpeculator driving Inkling2DFly2DraftModel with shared target KV."""
+    """1Cat-vLLM V2 BaseSpeculator driving Inkling2DFly2DraftModel V2 with shared target KV."""
+
+    samples_plain_steps = True
+    skips_unused_draft_copy = True
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
         self.vllm_config = vllm_config
@@ -385,6 +457,8 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         self._spec_k_cfg = spec_k_config()
         self._last_k = self.num_speculative_steps
         self._ckpt_path = _resolve_ckpt_path(vllm_config)
+        self._use_w4 = os.environ.get("INKLING_DFLY2_W4", "1").strip() != "0"
+        self._use_screen = os.environ.get("INKLING_DFLY2_SCREEN", "1").strip() != "0"
         self._use_fp8 = os.environ.get("INKLING_DFLY2_DTYPE", "fp16").strip().lower() == "fp8"
         self._stage_c_fp8 = (
             os.environ.get("INKLING_DFLY2_STAGE_C_DTYPE", "fp8").strip().lower() == "fp8"
@@ -408,9 +482,14 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         self.tp_size = 4
         self._sampler: Any = None
         self._head_info: tuple[Any, float | None, int, int, int, int] | None = None
-        # Draft-only quantized lm_head (100% lossless on target verification!)
+        # Draft-only quantized lm_head + 1-bit rotated Hadamard screen (100% lossless target verify!)
         self._lm_w4_packed: torch.Tensor | None = None
         self._lm_w4_scales: torch.Tensor | None = None
+        self._screen_dbits: torch.Tensor | None = None
+        self._screen_codes: torch.Tensor | None = None
+        self._screen_rowf: torch.Tensor | None = None
+        self._screen_rowpb: torch.Tensor | None = None
+        self._screen_n_ctas: int = 80
         self._lm_fp8_codes: torch.Tensor | None = None
         self._lm_fp8_s16: torch.Tensor | None = None
         self._lm_fp8_s32: torch.Tensor | None = None
@@ -433,7 +512,7 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         self._shard_greedy_logged = False
 
         self._bufs: dict[str, torch.Tensor] = {}
-        self._graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
+        self._graphs: dict[tuple[int, int, bool], torch.cuda.CUDAGraph] = {}
         self._graph_pool = None
         self._capture_counts_by_k: dict[int, list[int]] = {}
         self._cudagraph_mode = CUDAGraphMode.NONE
@@ -497,11 +576,13 @@ class Inkling2DFly2Speculator(BaseSpeculator):
             self.target_lm.set_aux_hidden_state_layers((48,))
 
         load_dfly2_ops_ext()
+        init_tp4_dp()
         self.model = Inkling2DFly2DraftModel(
             self._ckpt_path,
             self.device,
             self.tp_rank,
             self.tp_size,
+            use_w4=self._use_w4,
             use_fp8=self._use_fp8,
             stage_c_fp8=self._stage_c_fp8,
         )
@@ -628,10 +709,46 @@ class Inkling2DFly2Speculator(BaseSpeculator):
             del w_cpu_fp8, s_cpu_fp8, w_full_dq
             self._lm_w4_packed = packed
             self._lm_w4_scales = scales
+            if self._use_screen:
+                load_dfly2_screen_ext()
+                _, _, num_valid, _, _, _ = self._head_info
+
+                def _w_rows(s0: int, s1: int) -> torch.Tensor:
+                    if not target_fp8:
+                        return lm_head.weight[s0:s1]
+                    if sf is not None:
+                        wf0 = sf.get_tensor("model.llm.unembed.weight")[
+                            self.tp_rank * n_out + s0 : self.tp_rank * n_out + s1
+                        ].to(dev).float()
+                        sc0 = sf.get_tensor("model.llm.unembed.weight_scale")[
+                            self.tp_rank * n_out + s0 : self.tp_rank * n_out + s1
+                        ].to(dev).float()
+                        return wf0 * sc0[:, None]
+                    from vllm import _sm70_ops as sm70_ops
+
+                    n_pad = int(lm_head._fp8_s16.numel())
+                    w_kn = torch.empty((H_DIM, n_pad), dtype=torch.float16, device=dev)
+                    sm70_ops.fp8_qpn8_dequantize_sm70_out(
+                        w_kn, lm_head._fp8_codes, lm_head._fp8_s16.view(1, -1)
+                    )
+                    return w_kn[:, s0:s1].t().contiguous()
+
+                dbits, scodes, rowf, rowpb = build_screen_codes(_w_rows, num_valid, dev)
+                self._screen_dbits = dbits
+                self._screen_codes = scodes
+                self._screen_rowf = rowf
+                self._screen_rowpb = rowpb
+                self._screen_n_ctas = int(torch.cuda.get_device_properties(dev).multi_processor_count)
             if self.tp_rank == 0:
+                sc_mb = (
+                    (self._screen_codes.numel() * 4 + self._screen_rowf.numel() * 8) / 1e6
+                    if self._screen_codes is not None
+                    else 0.0
+                )
                 log.info(
-                    "inkling_v100.dfly2: draft-only W4 (INT4-g32) lm_head active (%.1f MB/GPU, exact target verify).",
+                    "inkling_v100.dfly2: draft-only W4 (INT4-g32) lm_head active (%.1f MB/GPU%s, exact target verify).",
                     (packed.numel() * 4 + scales.numel() * 2) / 1e6,
+                    f" + 1-bit H_256 screen {sc_mb:.1f} MB/GPU" if sc_mb > 0 else "",
                 )
 
     def _init_fused_embed_ar(self) -> None:
@@ -691,32 +808,37 @@ class Inkling2DFly2Speculator(BaseSpeculator):
             "req_slots": torch.zeros(B, dtype=torch.int32, device=dev),
             # Stage A
             "eh_in_local": torch.empty(B, H_DIM // 2, dtype=torch.float16, device=dev),
-            # Stage B (qrgkv_b has merged 6 sink cols at 2144..2150!)
+            # Stage B (qrgkv_b padded to 2176 for W4-g32; merged 6 sink cols at 2144..2150!)
             "res_f32": torch.empty(N8, H_DIM, dtype=torch.float32, device=dev),
             "x_norm": torch.empty(N8, H_DIM, dtype=torch.float16, device=dev),
-            "qrgkv_b": torch.empty(N8, 2150, dtype=torch.float16, device=dev),
+            "qrgkv_b": torch.empty(N8, 2176, dtype=torch.float16, device=dev),
             "q_b": torch.empty(N8, HQ_L, HD, dtype=torch.float16, device=dev),
-            "r_b": torch.empty(N8, HQ_L, D_REL, dtype=torch.float16, device=dev),
             "rel_all_b": torch.empty(N8, HQ_L, E_REL, dtype=torch.float16, device=dev),
             "k_blk_b": torch.empty(B, BLK, HKV_L, HD, dtype=torch.float16, device=dev),
             "v_blk_b": torch.empty(B, BLK, HKV_L, HD, dtype=torch.float16, device=dev),
             "ao_ctx_b": torch.empty(N8, HQ_L, HD, dtype=torch.float16, device=dev),
             "lse_ctx_b": torch.empty(N8, HQ_L, dtype=torch.float32, device=dev),
             "attn_out_b": torch.empty(N8, HQ_L * HD, dtype=torch.float16, device=dev),
+            "mid_b": torch.empty(N8, I_LOCAL, dtype=torch.float16, device=dev),
             "gu_b": torch.empty(N8, 2 * I_LOCAL, dtype=torch.float16, device=dev),
-            # Stage C (mega_c has merged 6 block_gate cols at 2528..2534; hc_out_in_c packs [mid_c(576) | attn_out_c(768)])
-            "inp_c": torch.empty(B, 2 * H_DIM, dtype=torch.float16, device=dev),
+            # Stage C (hoisted h_norm_all/mega_h_all; mega_c padded to 2560, block_gate at 2528..2534)
+            "inp0_c": torch.empty(B, 2 * H_DIM, dtype=torch.float16, device=dev),
+            "h_norm_all": torch.empty(MAX_GAMMA * B, H_DIM, dtype=torch.float16, device=dev),
+            "mega_h_all": torch.empty(MAX_GAMMA * B, 2560, dtype=torch.float16, device=dev),
+            "e_norm_c": torch.empty(B, H_DIM, dtype=torch.float16, device=dev),
             "kv0_c": torch.empty(B, 512, dtype=torch.float16, device=dev),
-            "mega_c": torch.empty(B, 2534, dtype=torch.float16, device=dev),
+            "mega_c": torch.empty(B, 2560, dtype=torch.float16, device=dev),
             "hc_out_in_c": torch.empty(B, HC_I_LOCAL + HQ_L * HD, dtype=torch.float16, device=dev),
             "q_c": torch.empty(B, HQ_L, HD, dtype=torch.float16, device=dev),
-            "r_c": torch.empty(B, HQ_L, D_REL, dtype=torch.float16, device=dev),
             "rel_all_c": torch.empty(B, HQ_L, E_REL, dtype=torch.float16, device=dev),
             "blk_k_c": torch.empty(B, BLK, HKV_L, HD, dtype=torch.float16, device=dev),
             "blk_v_c": torch.empty(B, BLK, HKV_L, HD, dtype=torch.float16, device=dev),
             "o_ctx_c": torch.empty(B, HQ_L, HD, dtype=torch.float16, device=dev),
             "h_corr_c": torch.empty(B, H_DIM, dtype=torch.float16, device=dev),
             "logits_c": torch.empty(B, lm_shard, dtype=torch.float32, device=dev),
+            "screen_cand": torch.empty(B, self._screen_n_ctas * 8, dtype=torch.int32, device=dev),
+            "screen_pv": torch.empty(B, 1, dtype=torch.float32, device=dev),
+            "screen_pi": torch.empty(B, 1, dtype=torch.int32, device=dev),
         }
 
         self._bufs = bufs
@@ -929,15 +1051,13 @@ class Inkling2DFly2Speculator(BaseSpeculator):
     def _draft_local_logits(self, h_corr: torch.Tensor, B: int) -> torch.Tensor:
         assert self._head_info is not None
         lm_head = self._head_info[0]
-        target_fp8 = bool(getattr(lm_head, "_fp8_ready", False))
-        # W4 INT4-g32 wins at small B (M=1..3: 82.5/95.8/116.0 us vs FP8 135.6 us; M=1..8 vs FP16 403-505 us)
-        if self._lm_w4_packed is not None and self._lm_w4_scales is not None:
-            if B <= 3 or (not target_fp8 and B <= 8):
-                out = self._bufs["logits_c"][:B]
-                load_dfly2_ops_ext().w4_lm_head_forward(
-                    h_corr, self._lm_w4_packed, self._lm_w4_scales, out
-                )
-                return out
+        # W4 INT4-g32 with M_TILE=8 beats FP8 QPN8 up to B<=8 (65 MB vs 115 MB/GPU!)
+        if self._lm_w4_packed is not None and self._lm_w4_scales is not None and B <= 8:
+            out = self._bufs["logits_c"][:B]
+            load_dfly2_ops_ext().w4_lm_head_forward(
+                h_corr, self._lm_w4_packed, self._lm_w4_scales, out
+            )
+            return out
         if self._lm_fp8_codes is not None and self._lm_fp8_s16 is not None and self._lm_fp8_s32 is not None:
             return fp8_qpn8_linear(
                 h_corr,
@@ -949,6 +1069,38 @@ class Inkling2DFly2Speculator(BaseSpeculator):
                 is_lm_head=True,
             )
         return self._target_local_logits(lm_head, h_corr)
+
+    def _screen_slot_parts(self, h_corr: torch.Tensor, B: int) -> tuple[torch.Tensor, torch.Tensor]:
+        assert (
+            self._head_info is not None
+            and self._screen_dbits is not None
+            and self._screen_codes is not None
+            and self._screen_rowf is not None
+            and self._screen_rowpb is not None
+            and self._lm_w4_packed is not None
+            and self._lm_w4_scales is not None
+        )
+        _, softcap, num_valid, id_base, _, _ = self._head_info
+        cand = self._bufs["screen_cand"][:B]
+        pv = self._bufs["screen_pv"][:B]
+        pi = self._bufs["screen_pi"][:B]
+        load_dfly2_screen_ext().screen_rerank_w4(
+            h_corr,
+            self._screen_dbits,
+            self._screen_codes,
+            self._screen_rowf,
+            self._screen_rowpb,
+            cand,
+            self._lm_w4_packed,
+            self._lm_w4_scales,
+            pv,
+            pi,
+            num_valid,
+            id_base,
+            float(softcap or 0.0),
+            self._screen_n_ctas,
+        )
+        return pv, pi
 
     def _sample_slot_parts(
         self, local_logits: torch.Tensor, B: int, step: int
@@ -972,23 +1124,32 @@ class Inkling2DFly2Speculator(BaseSpeculator):
             )
         return shard_argmax_parts(local_logits, softcap, num_valid, id_base)
 
-    def _sample_slot(self, h_corr: torch.Tensor, B: int, step: int) -> torch.Tensor:
+    def _sample_slot(self, h_corr: torch.Tensor, B: int, step: int, use_screen: bool = False) -> torch.Tensor:
         assert self._head_info is not None
         _, _, _, _, rank, world = self._head_info
-        local_logits = self._draft_local_logits(h_corr, B)
-        part_v, part_i = self._sample_slot_parts(local_logits, B, step)
+        if use_screen:
+            part_v, part_i = self._screen_slot_parts(h_corr, B)
+        else:
+            local_logits = self._draft_local_logits(h_corr, B)
+            part_v, part_i = self._sample_slot_parts(local_logits, B, step)
         packed = pick_pack(part_v, part_i, rank, world)
         if world > 1:
             packed = tensor_model_parallel_all_reduce(packed)
         return unpack_tokens(packed)
 
-    def _run_dfly2_core(self, B: int, K_active: int, skip_attn: bool = False) -> None:
+    def _run_dfly2_core(
+        self, B: int, K_active: int, skip_attn: bool = False, use_screen: bool = False
+    ) -> None:
         ext = load_dfly2_ops_ext()
         m = self.model
         assert m is not None and self.target_lm is not None and self._head_info is not None
         bufs = self._bufs
         N8 = B * BLK
         _, _, _, id_base, rank, world = self._head_info
+
+        use_dp = bool(dp_ready() and world == 4 and m.bb_mode == "w4" and N8 <= 256)
+        use_dp_c = bool(dp_ready() and world == 4 and m.sc_mode == "w4" and B <= 256)
+        dp_ext = load_tp4_dp_ext() if (use_dp or use_dp_c) else None
 
         anchor_tok = bufs["anchor_tok"][:B]
         anchor_pos = bufs["anchor_pos"][:B]
@@ -997,47 +1158,53 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         # ---- Stage A: normalized anchor embed + MTPFusion + block init + L0 input_layernorm ----
         e0 = self.target_lm.model.embed_input_ids(anchor_tok).to(torch.float16).contiguous()
         eh_in = bufs["eh_in_local"][:B]
-        # Allocate AllReduce inputs inside graph capture so CustomAllReduce uses zero-copy IPC!
-        eh_out = torch.empty((B, H_DIM), dtype=torch.float16, device=self.device)
-        ext.stage_a_prep(e0, prev_hidden, m.mtp_enorm, m.mtp_hnorm, eh_in, self.tp_rank, EPS)
-        m.eh_proj.forward_into(eh_in, eh_out)
-        eh_red = tensor_model_parallel_all_reduce(eh_out)
-
         res_f32 = bufs["res_f32"][:N8]
         x_norm = bufs["x_norm"][:N8]
-        ext.stage_a_fuse_norm(
-            e0, eh_red, m.mtp_gate, m.mask_embedding, m.layers[0].input_ln, res_f32, x_norm, EPS
-        )
+        ext.stage_a_prep(e0, prev_hidden, m.mtp_enorm, m.mtp_hnorm, eh_in, self.tp_rank, EPS)
+        if use_dp:
+            assert dp_ext is not None
+            m.eh_proj.forward_dp(eh_in)
+            dp_ext.recv_stage_a_fuse_norm(
+                e0, m.mtp_gate, m.mask_embedding, m.layers[0].input_ln, res_f32, x_norm, EPS
+            )
+        else:
+            eh_out = torch.empty((B, H_DIM), dtype=torch.float16, device=self.device)
+            m.eh_proj.forward_into(eh_in, eh_out)
+            eh_red = tensor_model_parallel_all_reduce(eh_out)
+            ext.stage_a_fuse_norm(
+                e0, eh_red, m.mtp_gate, m.mask_embedding, m.layers[0].input_ln, res_f32, x_norm, EPS
+            )
 
         # ---- Stage B: 3 parallel backbone layers reading target [L20, L23, L22] KV ----
         qrgkv_b = bufs["qrgkv_b"][:N8]
         sinks_b = qrgkv_b[:, 2144:2150]
         q_b = bufs["q_b"][:N8]
-        r_b = bufs["r_b"][:N8]
         rel_all_b = bufs["rel_all_b"][:N8]
         k_blk_b = bufs["k_blk_b"][:B]
         v_blk_b = bufs["v_blk_b"][:B]
         ao_ctx_b = bufs["ao_ctx_b"][:N8]
         lse_ctx_b = bufs["lse_ctx_b"][:N8]
         attn_out_b = bufs["attn_out_b"][:N8]
+        mid_b = bufs["mid_b"][:N8]
         gu_b = bufs["gu_b"][:N8]
 
         for li in range(3):
             layer = m.layers[li]
             layer.qrgkv_proj.forward_into(x_norm, qrgkv_b)
-            ext.stage_b_qkrv_prep(
+            # Fused Q/R/K/V prep + in-register r @ rel_proj (kills 3 cuBLAS launches!)
+            ext.stage_b_qkrv_prep_rel(
                 qrgkv_b,
                 anchor_pos,
                 layer.q_scale,
                 layer.r_scale,
+                layer.rel_proj,
                 q_b,
-                r_b,
+                rel_all_b,
                 k_blk_b,
                 v_blk_b,
                 not layer.is_local,
                 EPS,
             )
-            torch.mm(r_b.view(N8 * HQ_L, D_REL), layer.rel_proj, out=rel_all_b.view(N8 * HQ_L, E_REL))
             self._run_target_kv_attn(
                 li, q_b, rel_all_b, B, BLK, 0, ao_ctx_b, lse_ctx_b, skip_attn=skip_attn
             )
@@ -1054,30 +1221,47 @@ class Inkling2DFly2Speculator(BaseSpeculator):
                 attn_out_b,
                 SCALE,
             )
-            o_part_b = torch.empty((N8, H_DIM), dtype=torch.float16, device=self.device)
-            layer.wo_ud.forward_into(attn_out_b, o_part_b)
-            o_red = tensor_model_parallel_all_reduce(o_part_b)
-            ext.rmsnorm_res(o_red, res_f32, layer.post_ln, x_norm, EPS)
+            if use_dp:
+                assert dp_ext is not None
+                layer.wo_ud.forward_dp(attn_out_b)
+                dp_ext.recv_rmsnorm_res(res_f32, layer.post_ln, x_norm, EPS)
+            else:
+                o_part_b = torch.empty((N8, H_DIM), dtype=torch.float16, device=self.device)
+                layer.wo_ud.forward_into(attn_out_b, o_part_b)
+                o_red = tensor_model_parallel_all_reduce(o_part_b)
+                ext.rmsnorm_res(o_red, res_f32, layer.post_ln, x_norm, EPS)
 
-            layer.gate_up_proj.forward_into(x_norm, gu_b)
-            mid_b = silu_and_mul(gu_b)
-            mlp_part_b = torch.empty((N8, H_DIM), dtype=torch.float16, device=self.device)
-            layer.down_proj.forward_into(mid_b, mlp_part_b)
-            mlp_red = tensor_model_parallel_all_reduce(mlp_part_b)
+            # Fused W4 gated gate_up_proj + silu_and_mul (kills 3 silu_and_mul launches!)
+            layer.gate_up_proj.forward_gated_into(x_norm, mid_b, gu_b)
             next_ln = m.layers[li + 1].input_ln if li < 2 else m.final_norm
-            ext.rmsnorm_res(mlp_red, res_f32, next_ln, x_norm, EPS)
+            if use_dp:
+                assert dp_ext is not None
+                layer.down_proj.forward_dp(mid_b)
+                dp_ext.recv_rmsnorm_res(res_f32, next_ln, x_norm, EPS)
+            else:
+                mlp_part_b = torch.empty((N8, H_DIM), dtype=torch.float16, device=self.device)
+                layer.down_proj.forward_into(mid_b, mlp_part_b)
+                mlp_red = tensor_model_parallel_all_reduce(mlp_part_b)
+                ext.rmsnorm_res(mlp_red, res_f32, next_ln, x_norm, EPS)
 
         # x_norm is now h_bb [B*8, 2304] post-final-norm!
         h_bb = x_norm
 
-        # ---- Stage C: Slot 0 KV-only init (reads nothing from L22, skips MLP/Q/O/lm_head!) ----
-        inp_c = bufs["inp_c"][:B]
+        # ---- Stage C Init: Hoist ALL slot norms + Slot 0 KV + batched W_mega_h @ h_norm[1..K] ----
+        inp0_c = bufs["inp0_c"][:B]
+        h_norm_all = bufs["h_norm_all"][: K_active * B]
+        mega_h_all = bufs["mega_h_all"][: K_active * B]
+        e_norm_c = bufs["e_norm_c"][:B]
         kv0_c = bufs["kv0_c"][:B]
         blk_k_c = bufs["blk_k_c"][:B]
         blk_v_c = bufs["blk_v_c"][:B]
-        ext.stage_c_prep(h_bb, e0, m.hc_hidden_norm, m.hc_embed_norm, inp_c, 0, EPS)
-        m.hc_kv0_proj.forward_into(inp_c, kv0_c)
+
+        ext.stage_c_prep_init(
+            h_bb, e0, m.hc_hidden_norm, m.hc_embed_norm, h_norm_all, e_norm_c, inp0_c, K_active, EPS
+        )
+        m.hc_kv0_proj.forward_into(inp0_c, kv0_c)
         ext.stage_c_slot0_kv(kv0_c, blk_k_c, blk_v_c, EPS)
+        m.hc_mega_h.forward_into(h_norm_all, mega_h_all)
 
         # ---- Stage C: Sequential AttentiveCorrection slots 1..K_active (L22 SWA-1024!) ----
         mega_c = bufs["mega_c"][:B]
@@ -1086,30 +1270,30 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         mid_c = hc_out_in_c[:, :HC_I_LOCAL]
         attn_out_c = hc_out_in_c[:, HC_I_LOCAL:]
         q_c = bufs["q_c"][:B]
-        r_c = bufs["r_c"][:B]
         rel_all_c = bufs["rel_all_c"][:B]
         o_ctx_c = bufs["o_ctx_c"][:B]
         h_corr_c = bufs["h_corr_c"][:B]
 
-        # Prepare slot 1 input once before the loop
-        ext.stage_c_prep(h_bb, e0, m.hc_hidden_norm, m.hc_embed_norm, inp_c, 1, EPS)
-        use_fused_emb = bool(self._can_fuse_emb_ar and world > 1 and B <= 8)
+        use_dp_emb = bool(use_dp_c and self._can_fuse_emb_ar)
+        use_legacy_emb = bool((not use_dp_emb) and self._can_fuse_emb_ar and world > 1 and B <= 8)
 
         for slot in range(1, K_active + 1):
-            m.hc_mega_proj.forward_into(inp_c, mega_c)
-            ext.stage_c_qkrv_silu(
+            mega_h_s = mega_h_all[(slot - 1) * B : slot * B]
+            m.hc_mega_e.forward_add_into(e_norm_c, mega_h_s, mega_c)
+            # Fused SwiGLU + Q/R/K/V prep + in-register r @ hc_rel_proj (kills 7 cuBLAS launches!)
+            ext.stage_c_qkrv_silu_rel(
                 mega_c,
                 m.hc_q_scale,
                 m.hc_r_scale,
+                m.hc_rel_proj,
                 mid_c,
                 q_c,
-                r_c,
+                rel_all_c,
                 blk_k_c,
                 blk_v_c,
                 slot,
                 EPS,
             )
-            torch.mm(r_c.view(B * HQ_L, D_REL), m.hc_rel_proj, out=rel_all_c.view(B * HQ_L, E_REL))
             self._run_target_kv_attn(
                 2, q_c, rel_all_c, B, 1, slot, o_ctx_c, None, skip_attn=skip_attn
             )
@@ -1126,15 +1310,45 @@ class Inkling2DFly2Speculator(BaseSpeculator):
                 slot,
                 SCALE,
             )
-            delta_c = torch.empty((B, H_DIM), dtype=torch.float16, device=self.device)
-            m.hc_out_proj.forward_into(hc_out_in_c, delta_c)
-            delta_red = tensor_model_parallel_all_reduce(delta_c)
-            ext.add_slot_residual(h_bb, delta_red, h_corr_c, slot)
+            if use_dp_c:
+                assert dp_ext is not None
+                m.hc_out_proj.forward_dp(hc_out_in_c)
+                dp_ext.recv_add_slot_residual(h_bb, h_corr_c, slot)
+            else:
+                delta_c = torch.empty((B, H_DIM), dtype=torch.float16, device=self.device)
+                m.hc_out_proj.forward_into(hc_out_in_c, delta_c)
+                delta_red = tensor_model_parallel_all_reduce(delta_c)
+                ext.add_slot_residual(h_bb, delta_red, h_corr_c, slot)
 
-            if slot < K_active and use_fused_emb:
+            if use_dp_emb:
+                assert dp_ext is not None and self._emb_w is not None and self._emb_norm_w is not None
+                if use_screen:
+                    part_v, part_i = self._screen_slot_parts(h_corr_c, B)
+                else:
+                    local_logits = self._draft_local_logits(h_corr_c, B)
+                    part_v, part_i = self._sample_slot_parts(local_logits, B, slot - 1)
+                if slot < K_active:
+                    ext.pick_pack_direct_push(
+                        part_v,
+                        part_i,
+                        self._emb_w,
+                        self._emb_norm_w,
+                        m.hc_embed_norm,
+                        id_base,
+                        EPS,
+                        *dp_handles(),
+                    )
+                    dp_ext.recv_unpack_tok_and_e(self.draft_tokens, e_norm_c, slot - 1)
+                else:
+                    ext.push_tok_only_direct_push(part_v, part_i, *dp_handles())
+                    dp_ext.recv_tok_only(self.draft_tokens, B, slot - 1)
+            elif slot < K_active and use_legacy_emb:
                 assert self._emb_w is not None and self._emb_norm_w is not None
-                local_logits = self._draft_local_logits(h_corr_c, B)
-                part_v, part_i = self._sample_slot_parts(local_logits, B, slot - 1)
+                if use_screen:
+                    part_v, part_i = self._screen_slot_parts(h_corr_c, B)
+                else:
+                    local_logits = self._draft_local_logits(h_corr_c, B)
+                    part_v, part_i = self._sample_slot_parts(local_logits, B, slot - 1)
                 packed_emb = torch.empty(
                     (world, B, 8 + H_DIM), dtype=torch.float16, device=self.device
                 )
@@ -1156,18 +1370,19 @@ class Inkling2DFly2Speculator(BaseSpeculator):
                     h_bb,
                     m.hc_hidden_norm,
                     self.draft_tokens,
-                    inp_c,
+                    inp0_c,
                     slot - 1,
                     slot + 1,
                     world,
                     EPS,
                 )
+                e_norm_c.copy_(inp0_c[:, H_DIM:])
             else:
-                tok = self._sample_slot(h_corr_c, B, slot - 1)
+                tok = self._sample_slot(h_corr_c, B, slot - 1, use_screen=use_screen)
                 self.draft_tokens[:B, slot - 1].copy_(tok)
                 if slot < K_active:
                     e_prev = self.target_lm.model.embed_input_ids(tok).to(torch.float16).contiguous()
-                    ext.stage_c_prep(h_bb, e_prev, m.hc_hidden_norm, m.hc_embed_norm, inp_c, slot + 1, EPS)
+                    ext.stage_c_norm_e(e_prev, m.hc_embed_norm, e_norm_c, EPS)
 
     def _k_for(self, num_reqs: int) -> int:
         if self._spec_k_cfg is None:
@@ -1205,34 +1420,57 @@ class Inkling2DFly2Speculator(BaseSpeculator):
 
         from vllm.distributed.parallel_state import graph_capture
 
+        screen_modes: list[bool] = []
+        if self._screen_codes is not None:
+            screen_modes.append(True)
+        if self._probabilistic or not screen_modes:
+            screen_modes.append(False)
+
         ordered = sorted(pairs, key=lambda bk: (bk[0], bk[1]), reverse=True)
-        for b, k in ordered:
-            self._run_dfly2_core(b, k, skip_attn=False)
+        for sm in screen_modes:
+            for b, k in ordered:
+                self._run_dfly2_core(b, k, skip_attn=False, use_screen=sm)
         torch.cuda.synchronize(self.device)
 
         self._graph_pool = torch.cuda.graph_pool_handle()
         with graph_capture(device=self.device, context=self._capture_context) as ctx:
-            for b, k in ordered:
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool=self._graph_pool, stream=ctx.stream):
-                    self._run_dfly2_core(b, k, skip_attn=False)
-                self._graphs[(b, k)] = g
+            for sm in screen_modes:
+                for b, k in ordered:
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=self._graph_pool, stream=ctx.stream):
+                        self._run_dfly2_core(b, k, skip_attn=False, use_screen=sm)
+                    self._graphs[(b, k, sm)] = g
         torch.cuda.synchronize(self.device)
         if self.tp_rank == 0:
             log.info(
-                "inkling_v100.dfly2: captured %d FULL CUDA graphs (%s, probabilistic=%s)",
+                "inkling_v100.dfly2: captured %d FULL CUDA graphs (%s, screen=%s, dp=%s, w4=%s, probabilistic=%s)",
                 len(self._graphs),
                 ", ".join(f"K={k}:{cs}" for k, cs in sorted(by_k.items())),
+                self._screen_codes is not None,
+                dp_ready(),
+                self._use_w4,
                 self._probabilistic,
             )
 
-    def _pick_graph_b(self, num_reqs: int, k: int) -> int | None:
+    def _pick_graph_b(self, num_reqs: int, k: int, use_screen: bool) -> int | None:
         if not self._graphs:
             return None
         for b in self._capture_counts_by_k.get(k, ()):
-            if b >= num_reqs and (b, k) in self._graphs:
+            if b >= num_reqs and (b, k, use_screen) in self._graphs:
                 return b
         return None
+
+    def _can_use_screen_now(self, input_batch: InputBatch) -> bool:
+        if self._screen_codes is None:
+            return False
+        if not self._probabilistic:
+            return True
+        if self._sampler is None:
+            return False
+        idx = input_batch.idx_mapping_np
+        if idx.size == 0:
+            return False
+        return bool(np.all(self._sampler.sampling_states.temperature.np[idx] == 0.0))
 
     def propose(
         self,
@@ -1278,7 +1516,7 @@ class Inkling2DFly2Speculator(BaseSpeculator):
             self._bufs["anchor_pos"][:b_run].zero_()
             self._bufs["prev_hidden"][:b_run].zero_()
             self._bufs["req_slots"][:b_run].fill_(-1)
-            self._run_dfly2_core(b_run, k, skip_attn=True)
+            self._run_dfly2_core(b_run, k, skip_attn=True, use_screen=False)
             return self.draft_tokens[:num_reqs]
 
         self._ensure_ready()
@@ -1286,7 +1524,8 @@ class Inkling2DFly2Speculator(BaseSpeculator):
             self.temperature.copy_(temperature)
             self.seeds.copy_(seeds)
 
-        b_graph = None if dummy_run else self._pick_graph_b(num_reqs, k)
+        use_screen = False if dummy_run else self._can_use_screen_now(input_batch)
+        b_graph = None if dummy_run else self._pick_graph_b(num_reqs, k, use_screen)
         b_pad = b_graph if b_graph is not None else num_reqs
 
         ext = load_dfly2_ops_ext()
@@ -1311,17 +1550,23 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         )
 
         if b_graph is not None:
-            self._graphs[(b_graph, k)].replay()
-            if ("graph", b_graph, k) not in _SEEN and self.tp_rank == 0 and len(_SEEN) < 32:
-                _SEEN.add(("graph", b_graph, k))
-                log.info("inkling_v100.dfly2: FULL graph replay B=%d (pad=%d) K=%d", num_reqs, b_graph, k)
+            self._graphs[(b_graph, k, use_screen)].replay()
+            if ("graph", b_graph, k, use_screen) not in _SEEN and self.tp_rank == 0 and len(_SEEN) < 32:
+                _SEEN.add(("graph", b_graph, k, use_screen))
+                log.info(
+                    "inkling_v100.dfly2: FULL graph replay B=%d (pad=%d) K=%d screen=%s",
+                    num_reqs, b_graph, k, use_screen,
+                )
         else:
-            self._run_dfly2_core(b_pad, k, skip_attn=False)
-            if ("eager", b_pad, k) not in _SEEN and self.tp_rank == 0 and len(_SEEN) < 32:
-                _SEEN.add(("eager", b_pad, k))
-                log.info("inkling_v100.dfly2: eager run B=%d K=%d (dummy=%s)", b_pad, k, dummy_run)
+            self._run_dfly2_core(b_pad, k, skip_attn=False, use_screen=use_screen)
+            if ("eager", b_pad, k, use_screen) not in _SEEN and self.tp_rank == 0 and len(_SEEN) < 32:
+                _SEEN.add(("eager", b_pad, k, use_screen))
+                log.info(
+                    "inkling_v100.dfly2: eager run B=%d K=%d screen=%s (dummy=%s)",
+                    b_pad, k, use_screen, dummy_run,
+                )
 
-        if self._probabilistic and self._dense_local is not None and not dummy_run:
+        if not use_screen and self._probabilistic and self._dense_local is not None and not dummy_run:
             self._row_gathered[input_batch.idx_mapping_np] = False
         return self.draft_tokens[:num_reqs]
 

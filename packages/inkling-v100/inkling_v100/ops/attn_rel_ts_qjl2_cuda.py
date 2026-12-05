@@ -17,6 +17,7 @@ _EXT: Any = None
 _LINEAR_SLOTS: dict[tuple[str, int | None], torch.Tensor] = {}
 _EMPTY_F32_BY_DEV: dict[tuple[str, int | None], torch.Tensor] = {}
 _STAGE_WS_BY_DEV: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_REFINE_WS_BY_DEV: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]] = {}
 _ACTIVE_OWNERS: list[Any] = []
 _PREALLOC_INSTALLED = False
 
@@ -25,6 +26,32 @@ HALF_B = 40
 SUB_BYTES = 2688
 MAX_B = 256
 MAX_PAGES_PER_SEQ = 8192  # supports up to 131,072 tokens/seq
+
+HOST_PREC_NONE = 0
+HOST_PREC_INT8 = 1   # 144 B/tok/h (128B sym int8 + 16B 4xFP32 group-32 scales)
+HOST_PREC_FP16 = 2   # 256 B/tok/h (128 x FP16)
+HOST_PREC_K6V4 = 3   # 2688 B / (16-tok sub_id, h) compact K6V4 slab
+
+_PREC_NAMES = {
+    HOST_PREC_NONE: "none",
+    HOST_PREC_INT8: "int8",
+    HOST_PREC_FP16: "fp16",
+    HOST_PREC_K6V4: "k6v4",
+}
+
+
+def host_plane_bytes(prec: int) -> int:
+    return 256 if prec == HOST_PREC_FP16 else (144 if prec == HOST_PREC_INT8 else 0)
+
+
+def host_sub_bytes(k_prec: int, v_prec: int) -> int:
+    if k_prec == HOST_PREC_K6V4 or v_prec == HOST_PREC_K6V4:
+        return SUB_BYTES
+    return PT * (host_plane_bytes(k_prec) + host_plane_bytes(v_prec))
+
+
+def prec_name(prec: int) -> str:
+    return _PREC_NAMES.get(int(prec), str(prec))
 
 
 def _ensure_cuda_in_path() -> None:
@@ -46,7 +73,7 @@ def ts_qjl2_global_enabled() -> bool:
 
 
 def ts_qjl2_top_frac_cfg() -> float:
-    return float(os.environ.get("INKLING_TS_TOP_FRAC", "0.125") or "0.125")
+    return max(0.0, min(1.0, float(os.environ.get("INKLING_TS_TOP_FRAC", "0.125") or "0.125")))
 
 
 def ts_qjl2_sinks_cfg() -> int:
@@ -60,7 +87,87 @@ def ts_qjl2_recent_cfg() -> int:
 
 
 def ts_qjl2_hot_mb_cfg() -> float:
-    return float(os.environ.get("INKLING_TS_HOT_MB", "128") or "128")
+    return float(os.environ.get("INKLING_TS_HOT_MB", "384") or "384")
+
+
+def _parse_single_prec(raw: str, is_k: bool) -> int:
+    s = raw.strip().lower()
+    if s in ("k6", "v4", "k6v4", "compact"):
+        return HOST_PREC_K6V4
+    if s in ("int8", "i8", "q8", "8"):
+        return HOST_PREC_INT8
+    if s in ("fp16", "f16", "half", "16"):
+        return HOST_PREC_FP16
+    raise ValueError(
+        f"attn_rel_ts_qjl2_cuda: unsupported host {'K' if is_k else 'V'} precision {raw!r} "
+        "(expected k6v4|int8|fp16)"
+    )
+
+
+def ts_qjl2_refine_mode_cfg() -> str:
+    """Return Stage-2b refinement mode: 'off', 'v', or 'kv'."""
+    raw = (os.environ.get("INKLING_TS_REFINE", "") or "").strip().lower()
+    if not raw or raw in ("0", "false", "no", "off", "none"):
+        return "off"
+    if raw in ("v", "fp16v", "v_only"):
+        return "v"
+    if raw in ("1", "true", "yes", "on", "kv", "fp16kv", "both"):
+        return "kv"
+    raise ValueError(f"attn_rel_ts_qjl2_cuda: unsupported INKLING_TS_REFINE={raw!r} (expected off|v|kv)")
+
+
+def ts_qjl2_host_prec_cfg() -> tuple[int, int]:
+    """Return (host_k_prec, host_v_prec) for the single zero-duplication Tier-2 Host slab."""
+    rmode = ts_qjl2_refine_mode_cfg()
+    kv_raw = (os.environ.get("INKLING_TS_HOST_KV", "") or "").strip().lower()
+    k_raw = (os.environ.get("INKLING_TS_HOST_K", "") or "").strip().lower()
+    v_raw = (os.environ.get("INKLING_TS_HOST_V", "") or "").strip().lower()
+
+    if kv_raw:
+        if kv_raw in ("k6v4", "compact"):
+            kp, vp = HOST_PREC_K6V4, HOST_PREC_K6V4
+        elif kv_raw in ("int8", "i8", "i8i8", "q8"):
+            kp, vp = HOST_PREC_INT8, HOST_PREC_INT8
+        elif kv_raw in ("i8f16", "k8v16", "int8_fp16"):
+            kp, vp = HOST_PREC_INT8, HOST_PREC_FP16
+        elif kv_raw in ("f16i8", "k16v8", "fp16_int8"):
+            kp, vp = HOST_PREC_FP16, HOST_PREC_INT8
+        elif kv_raw in ("fp16", "f16", "f16f16", "half"):
+            kp, vp = HOST_PREC_FP16, HOST_PREC_FP16
+        else:
+            raise ValueError(
+                f"attn_rel_ts_qjl2_cuda: unsupported INKLING_TS_HOST_KV={kv_raw!r} "
+                "(expected k6v4|int8|i8f16|f16i8|fp16)"
+            )
+    elif k_raw or v_raw:
+        default_p = "fp16" if rmode != "off" else "k6v4"
+        kp = _parse_single_prec(k_raw or default_p, True)
+        vp = _parse_single_prec(v_raw or default_p, False)
+    else:
+        if rmode == "off":
+            kp, vp = HOST_PREC_K6V4, HOST_PREC_K6V4
+        else:
+            kp, vp = HOST_PREC_FP16, HOST_PREC_FP16
+
+    if (kp == HOST_PREC_K6V4) != (vp == HOST_PREC_K6V4):
+        raise ValueError(
+            "attn_rel_ts_qjl2_cuda: compact k6v4 host mode applies to both K and V; "
+            "for mixed precision use int8 + fp16 (e.g. INKLING_TS_HOST_K=int8 INKLING_TS_HOST_V=fp16)"
+        )
+    if rmode != "off" and kp == HOST_PREC_K6V4:
+        raise ValueError(
+            f"attn_rel_ts_qjl2_cuda: INKLING_TS_REFINE={rmode!r} requires unified host precision "
+            "(set INKLING_TS_HOST_KV=int8|i8f16|f16i8|fp16)"
+        )
+    return kp, vp
+
+
+def ts_qjl2_refine_eps_cfg() -> float:
+    return max(0.0, float((os.environ.get("INKLING_TS_REFINE_EPS", "") or "0.001").strip()))
+
+
+def ts_qjl2_refine_max_k_cfg() -> int:
+    return max(16, int((os.environ.get("INKLING_TS_REFINE_MAX_K", "") or "256").strip()))
 
 
 def layer_seeds(prefix: str, pass_idx: int, tp_rank: int) -> tuple[int, int, int]:
@@ -160,6 +267,30 @@ def get_ts_stage_ws(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, t
     return ws
 
 
+def get_ts_refine_ws(
+    device: torch.device,
+    min_tokens: int = 2048,
+    min_max_k: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (device.type, device.index)
+    ws = _REFINE_WS_BY_DEV.get(key)
+    if ws is None or ws[5] < min_tokens or ws[6] < min_max_k:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"attn_rel_ts_qjl2_cuda: refine workspace too small ({min_tokens}, {min_max_k}) inside capture"
+            )
+        t_cap = max(min_tokens, ws[5] if ws is not None else 2048)
+        k_cap = max(min_max_k, ws[6] if ws is not None else 256)
+        lse_buf = torch.empty((t_cap, 6), dtype=torch.float32, device=device)
+        ref_meta = torch.empty((t_cap * 2, k_cap, 4), dtype=torch.int32, device=device)
+        ref_p = torch.empty((t_cap * 2, k_cap, 3), dtype=torch.float32, device=device)
+        ref_cnt = torch.zeros((t_cap * 2 * 2,), dtype=torch.int32, device=device)
+        ref_stats = torch.zeros((2,), dtype=torch.int64, device=device)
+        ws = (lse_buf, ref_meta, ref_p, ref_cnt, ref_stats, t_cap, k_cap)
+        _REFINE_WS_BY_DEV[key] = ws
+    return ws[0], ws[1], ws[2], ws[3], ws[4]
+
+
 def get_pass_seeds(owner_mod: Any, pass_idx: int) -> tuple[int, int, int]:
     eff_pass = 0 if (owner_mod.elr_global_kv or not owner_mod.pass_caches) else pass_idx
     seeds = owner_mod._ts_seeds.get(eff_pass)
@@ -176,9 +307,9 @@ def ensure_ts_pool(
     max_num_seqs: int = 64,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-    torch.Tensor, torch.Tensor, torch.Tensor, int, int, int,
+    torch.Tensor, torch.Tensor, torch.Tensor, int, int, int, int, int,
 ]:
-    """Return per-(layer, pass) Tier-1/Tier-2 pool buffers, allocated lazily before CUDA graph capture."""
+    """Return per-(layer, pass) Tier-1/Tier-2 pool buffers (SINGLE non-duplicated host_slab)."""
     eff_pass = 0 if (owner_mod.elr_global_kv or not owner_mod.pass_caches) else pass_idx
     pools = owner_mod._ts_pools
     num_blocks = int(key_cache.shape[0])
@@ -201,23 +332,28 @@ def ensure_ts_pool(
 
     s_pages = (int(owner_mod._ts_sinks) // PT) * 2
     r_pages = ((int(owner_mod._ts_recent) // PT + 2) * 2) if int(owner_mod._ts_recent) > 0 else 0
-    n_sink = min(n_tot // 6, max(16, max_num_seqs) * s_pages) if s_pages > 0 else 0
-    n_rec = min(n_tot // 2, max(16, max_num_seqs) * r_pages) if r_pages > 0 else 0
+    n_sink = min(n_tot // 8, max(16, max_num_seqs) * s_pages) if s_pages > 0 else 0
+    n_rec = min(n_tot // 4, max(16, max_num_seqs) * r_pages) if r_pages > 0 else 0
     n_cold = max(128, n_tot - n_sink - n_rec)
     n_tot = n_sink + n_rec + n_cold
 
-    host_k6v4 = ext.alloc_mapped_pinned_u8(total_sub_h * SUB_BYTES, idx)
+    host_k_prec = int(getattr(owner_mod, "_ts_host_k_prec", HOST_PREC_K6V4))
+    host_v_prec = int(getattr(owner_mod, "_ts_host_v_prec", HOST_PREC_K6V4))
+    h_sub_bytes = host_sub_bytes(host_k_prec, host_v_prec)
+
+    host_slab = ext.alloc_mapped_pinned_u8(total_sub_h * h_sub_bytes, idx)
     hot_k6v4 = torch.empty((n_tot, SUB_BYTES), dtype=torch.uint8, device=dev)
     hot_map = torch.full((total_sub_h,), -1, dtype=torch.int32, device=dev)
     hot_owner = torch.full((n_tot,), -1, dtype=torch.int32, device=dev)
     hot_sig = torch.zeros((n_tot,), dtype=torch.int64, device=dev)
     hot_ref = torch.zeros((n_tot,), dtype=torch.int32, device=dev)
-    hot_cursors = torch.zeros((4,), dtype=torch.int32, device=dev)
+    hot_cursors = torch.zeros((8,), dtype=torch.int32, device=dev)
     hot_stats = torch.zeros((2,), dtype=torch.int64, device=dev)
 
     res = (
-        host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig,
+        host_slab, hot_k6v4, hot_map, hot_owner, hot_sig,
         hot_ref, hot_cursors, hot_stats, n_sink, n_rec, n_cold,
+        host_k_prec, host_v_prec,
     )
     pools[eff_pass] = res
     return res
@@ -243,6 +379,8 @@ def register_ts_owner(owner_mod: Any) -> None:
                         get_ts_linear_slots(8192, dev)
                         get_ts_stage_ws(dev)
                         preallocate_dec_ws(slots=65536, device=dev)
+                        if ts_qjl2_refine_mode_cfg() != "off":
+                            get_ts_refine_ws(dev, min_tokens=2048, min_max_k=ts_qjl2_refine_max_k_cfg())
                         cfg = getattr(self, "vllm_config", None)
                         mseqs = int(cfg.scheduler_config.max_num_seqs) if cfg is not None else 64
                         for owner in _ACTIVE_OWNERS:
@@ -281,7 +419,10 @@ def ts_qjl2_scatter_write_cuda(
     recent: int = 256,
 ) -> None:
     ext = load_attn_rel_ts_qjl2_ext()
-    host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig, hot_ref, hot_cursors, _, n_sink, n_rec, _ = pool
+    (
+        host_slab, hot_k6v4, hot_map, hot_owner, hot_sig,
+        hot_ref, hot_cursors, _, n_sink, n_rec, _, host_k_prec, host_v_prec,
+    ) = pool
     ext.ts_qjl2_scatter_write(
         k_in,
         v_in,
@@ -290,7 +431,7 @@ def ts_qjl2_scatter_write_cuda(
         kv_slot_mapping,
         positions,
         token_seq_lens,
-        host_k6v4,
+        host_slab,
         hot_k6v4,
         hot_map,
         hot_owner,
@@ -304,6 +445,8 @@ def ts_qjl2_scatter_write_cuda(
         int(seed_k),
         int(seed_qjl),
         int(seed_v),
+        int(host_k_prec),
+        int(host_v_prec),
     )
 
 
@@ -331,6 +474,9 @@ def rel_ts_qjl2_decode_attention_cuda(
     top_frac: float = 0.125,
     num_splits: int = 0,
     track_stats: bool = False,
+    refine_mode: str = "off",
+    refine_eps: float = 0.001,
+    refine_max_k: int = 256,
 ) -> None:
     T_total = q.shape[0]
     if T_total == 0:
@@ -351,7 +497,18 @@ def rel_ts_qjl2_decode_attention_cuda(
         empty = _get_empty_f32(q.device)
         o_part, ml_part = empty, empty
     p_sc, p_sl, p_mp = get_ts_stage_ws(q.device)
-    host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig, hot_ref, hot_cursors, hot_stats, n_sink, n_rec, n_cold = pool
+    (
+        host_slab, hot_k6v4, hot_map, hot_owner, hot_sig,
+        hot_ref, hot_cursors, hot_stats, n_sink, n_rec, n_cold,
+        host_k_prec, host_v_prec,
+    ) = pool
+    rmode_i = 0 if refine_mode == "off" else (1 if refine_mode == "v" else 2)
+    lse_buf = ref_meta = ref_p = ref_cnt = ref_stats = None
+    if rmode_i > 0:
+        lse_buf, ref_meta, ref_p, ref_cnt, rstats_t = get_ts_refine_ws(
+            q.device, min_tokens=max(T_total, num_actual_tokens), min_max_k=int(refine_max_k)
+        )
+        ref_stats = rstats_t if track_stats else None
     ext.attn_rel_ts_qjl2_dec_forward(
         q,
         key_cache.view(torch.uint8),
@@ -368,7 +525,7 @@ def rel_ts_qjl2_decode_attention_cuda(
         p_sc,
         p_sl,
         p_mp,
-        host_k6v4,
+        host_slab,
         hot_k6v4,
         hot_map,
         hot_owner,
@@ -389,6 +546,16 @@ def rel_ts_qjl2_decode_attention_cuda(
         int(seed_k),
         int(seed_qjl),
         int(seed_v),
+        int(host_k_prec),
+        int(host_v_prec),
+        int(rmode_i),
+        float(refine_eps),
+        int(refine_max_k),
+        lse_buf,
+        ref_meta,
+        ref_p,
+        ref_cnt,
+        ref_stats,
     )
 
 
@@ -412,19 +579,29 @@ def rel_ts_qjl2_prefill_wmma_cuda(
     seed_k: int,
     seed_v: int,
 ) -> None:
-    if num_actual_tokens <= 0 or q.shape[0] == 0:
+    if num_actual_tokens <= 0 or q.shape[0] == 0 or cache_seqlens.numel() == 0:
         return
     ext = load_attn_rel_ts_qjl2_ext()
-    host_k6v4, hot_k6v4, hot_map, _, hot_sig, _, _, _, _, _, _ = pool
+    host_slab, hot_k6v4, hot_map, hot_owner, hot_sig, _, _, _, _, _, _, host_k_prec, host_v_prec = pool
+    sl_list = cache_seqlens.to(dtype=torch.int32).tolist()
+    cu_list = [0]
+    total_subs = 0
+    for sl in sl_list:
+        if sl > 0:
+            total_subs += (sl + PT - 1) // PT
+        cu_list.append(total_subs)
+    cu_sub_offsets = torch.tensor(cu_list, dtype=torch.int32, device=q.device)
+    staged_k6v4 = torch.empty((total_subs * 2, SUB_BYTES), dtype=torch.uint8, device=q.device)
     ext.attn_rel_ts_qjl2_pf_wmma_forward(
         q,
         r,
         rel_proj,
         key_cache.view(torch.uint8),
         value_cache.view(torch.uint8),
-        host_k6v4,
+        host_slab,
         hot_k6v4,
         hot_map,
+        hot_owner,
         hot_sig,
         gate,
         sinks,
@@ -437,6 +614,10 @@ def rel_ts_qjl2_prefill_wmma_cuda(
         float(softmax_scale),
         int(seed_k),
         int(seed_v),
+        staged_k6v4,
+        cu_sub_offsets,
+        int(host_k_prec),
+        int(host_v_prec),
     )
 
 
@@ -467,7 +648,11 @@ def dfly2_ts_qjl2_ctx_attn_cuda(
 ) -> None:
     ext = load_attn_rel_ts_qjl2_ext()
     p_sc, p_sl, p_mp = get_ts_stage_ws(q.device)
-    host_k6v4, hot_k6v4, hot_map, hot_owner, hot_sig, hot_ref, hot_cursors, _, n_sink, n_rec, n_cold = pool
+    (
+        host_slab, hot_k6v4, hot_map, hot_owner, hot_sig,
+        hot_ref, hot_cursors, _, n_sink, n_rec, n_cold,
+        host_k_prec, host_v_prec,
+    ) = pool
     ext.dfly2_ts_qjl2_ctx_attn_forward(
         q,
         key_cache.view(torch.uint8),
@@ -483,7 +668,7 @@ def dfly2_ts_qjl2_ctx_attn_cuda(
         p_sc,
         p_sl,
         p_mp,
-        host_k6v4,
+        host_slab,
         hot_k6v4,
         hot_map,
         hot_owner,
@@ -504,4 +689,6 @@ def dfly2_ts_qjl2_ctx_attn_cuda(
         int(seed_k),
         int(seed_qjl),
         int(seed_v),
+        int(host_k_prec),
+        int(host_v_prec),
     )

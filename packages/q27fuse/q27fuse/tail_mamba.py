@@ -8,8 +8,12 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu import mamba_align as _MA
 from vllm.v1.worker.gpu.mamba_align import _TEMPORAL_TILES, _copy_mamba_state_block
+import inspect as _inspect
 
 _copy_to_block_id = getattr(_MA, "_copy_mamba_state_to_block_id", None)
+# v1.5.5+: preprocess_state passes request-indexed block tables so mamba_align indexes by req_idx (v1.5.4 used batch_idx)
+_pre_fn = getattr(_MA, "_precopy_mamba_align_kernel", None)
+_USE_REQ_BT = bool(_pre_fn is not None and "req_idx," in _inspect.getsource(getattr(_pre_fn, "fn", _pre_fn)))
 
 
 @triton.jit
@@ -18,7 +22,7 @@ def _q27_precopy_kernel(
     state_block_strides_ptr, state_elem_sizes_ptr, state_inner_sizes_ptr, state_conv_widths_ptr,
     state_group_indices_ptr, idx_mapping_ptr, query_start_loc_ptr, num_reqs,
     COPY_BLOCK_SIZE: tl.constexpr, TEMPORAL_TILES: tl.constexpr, TEMPORAL_REPLAY: tl.constexpr,
-    BLOCK_R: tl.constexpr,
+    BLOCK_R: tl.constexpr, USE_REQ_BT: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     state_idx = pid // TEMPORAL_TILES
@@ -47,8 +51,9 @@ def _q27_precopy_kernel(
             query_end = tl.load(query_start_loc_ptr + b + 1)
             single_token_tail = query_end - query_start == 1 and token_bias > 0
             if not (src_col < 0 or (src_col == dst_col and not single_token_tail)):
+                bt_row = req_idx if USE_REQ_BT else b
                 _copy_mamba_state_block(
-                    state_idx, b, src_col, dst_col, token_bias, block_table_ptrs_ptr, block_table_stride_req,
+                    state_idx, bt_row, src_col, dst_col, token_bias, block_table_ptrs_ptr, block_table_stride_req,
                     state_base_addrs_ptr, state_block_strides_ptr, state_elem_sizes_ptr, state_inner_sizes_ptr,
                     state_conv_widths_ptr, state_group_indices_ptr, tile_idx, COPY_BLOCK_SIZE, TEMPORAL_TILES,
                     TEMPORAL_REPLAY)
@@ -63,6 +68,7 @@ def _q27_postprocess_kernel(
     MAMBA_BLOCK_SIZE: tl.constexpr, COPY_BLOCK_SIZE: tl.constexpr, TEMPORAL_TILES: tl.constexpr,
     TEMPORAL_REPLAY: tl.constexpr, BLOCK_R: tl.constexpr,
     HAS_DECODE_CKPT: tl.constexpr = False, DECODE_CKPT_MAX_REQS: tl.constexpr = 0,
+    USE_REQ_BT: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     state_meta_idx = pid // TEMPORAL_TILES
@@ -103,8 +109,9 @@ def _q27_postprocess_kernel(
                     if TEMPORAL_REPLAY:
                         skip_f = skip_f | (tl.load(state_conv_widths_ptr + state_meta_idx) == 0)
                     if not skip_f:
+                        bt_row = req_idx if USE_REQ_BT else b
                         _copy_mamba_state_block(
-                            state_meta_idx, b, src_col, dst_col, token_bias, block_table_ptrs_ptr,
+                            state_meta_idx, bt_row, src_col, dst_col, token_bias, block_table_ptrs_ptr,
                             block_table_stride_req, state_base_addrs_ptr, state_block_strides_ptr, state_elem_sizes_ptr,
                             state_inner_sizes_ptr, state_conv_widths_ptr, state_group_indices_ptr, tile_idx,
                             COPY_BLOCK_SIZE, TEMPORAL_TILES, TEMPORAL_REPLAY)
@@ -136,8 +143,9 @@ def _q27_postprocess_kernel(
                                 if was_spec:
                                     skip_ckpt = tl.load(state_conv_widths_ptr + state_meta_idx) == 0
                             if not skip_ckpt:
+                                bt_row = req_idx if USE_REQ_BT else b
                                 _copy_to_block_id(
-                                    state_meta_idx, b, src_col, ckpt_dst_id, bias_64, block_table_ptrs_ptr,
+                                    state_meta_idx, bt_row, src_col, ckpt_dst_id, bias_64, block_table_ptrs_ptr,
                                     block_table_stride_req, state_base_addrs_ptr, state_block_strides_ptr,
                                     state_elem_sizes_ptr, state_inner_sizes_ptr, state_conv_widths_ptr,
                                     state_group_indices_ptr, tile_idx, COPY_BLOCK_SIZE, TEMPORAL_TILES, TEMPORAL_REPLAY)
@@ -156,7 +164,7 @@ def run_precopy(ctx, num_reqs, state_idx, src_col, token_bias, idx_mapping, quer
         ctx.state_block_strides, ctx.state_elem_sizes, ctx.state_inner_sizes, ctx.state_conv_widths,
         ctx.state_group_indices, idx_mapping, query_start_loc, num_reqs,
         COPY_BLOCK_SIZE=1024, TEMPORAL_TILES=_TEMPORAL_TILES, TEMPORAL_REPLAY=temporal_replay,
-        BLOCK_R=_block_r(num_reqs))
+        BLOCK_R=_block_r(num_reqs), USE_REQ_BT=_USE_REQ_BT)
 
 
 def run_postprocess(ctx, num_reqs, num_accepted_tokens, state_idx, new_num_computed_tokens, idx_mapping,
@@ -182,7 +190,8 @@ def run_postprocess(ctx, num_reqs, num_accepted_tokens, state_idx, new_num_compu
         MAMBA_BLOCK_SIZE=ctx.block_size, COPY_BLOCK_SIZE=1024, TEMPORAL_TILES=_TEMPORAL_TILES,
         TEMPORAL_REPLAY=temporal_replay, BLOCK_R=_block_r(num_reqs),
         HAS_DECODE_CKPT=has_decode_ckpt,
-        DECODE_CKPT_MAX_REQS=(decode_ckpt_slots.shape[1] if decode_ckpt_slots is not None else 0))
+        DECODE_CKPT_MAX_REQS=(decode_ckpt_slots.shape[1] if decode_ckpt_slots is not None else 0),
+        USE_REQ_BT=_USE_REQ_BT)
 
 
 @triton.jit
@@ -194,6 +203,7 @@ def _q27_accept_kernel(
     HAS_REPLAY: tl.constexpr, MAMBA_BLOCK_SIZE: tl.constexpr, COPY_BLOCK_SIZE: tl.constexpr,
     TEMPORAL_TILES: tl.constexpr, TEMPORAL_REPLAY: tl.constexpr, BLOCK_R: tl.constexpr,
     HAS_DECODE_CKPT: tl.constexpr = False, DECODE_CKPT_MAX_REQS: tl.constexpr = 0,
+    USE_REQ_BT: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     state_meta_idx = pid // TEMPORAL_TILES
@@ -237,8 +247,9 @@ def _q27_accept_kernel(
                     if TEMPORAL_REPLAY:
                         skip_f = skip_f | (tl.load(state_conv_widths_ptr + state_meta_idx) == 0)
                     if not skip_f:
+                        bt_row = req_idx if USE_REQ_BT else b
                         _copy_mamba_state_block(
-                            state_meta_idx, b, src_col, dst_col, token_bias, block_table_ptrs_ptr,
+                            state_meta_idx, bt_row, src_col, dst_col, token_bias, block_table_ptrs_ptr,
                             block_table_stride_req, state_base_addrs_ptr, state_block_strides_ptr, state_elem_sizes_ptr,
                             state_inner_sizes_ptr, state_conv_widths_ptr, state_group_indices_ptr, tile_idx,
                             COPY_BLOCK_SIZE, TEMPORAL_TILES, TEMPORAL_REPLAY)
@@ -270,8 +281,9 @@ def _q27_accept_kernel(
                                 if was_spec:
                                     skip_ckpt = tl.load(state_conv_widths_ptr + state_meta_idx) == 0
                             if not skip_ckpt:
+                                bt_row = req_idx if USE_REQ_BT else b
                                 _copy_to_block_id(
-                                    state_meta_idx, b, src_col, ckpt_dst_id, bias_64, block_table_ptrs_ptr,
+                                    state_meta_idx, bt_row, src_col, ckpt_dst_id, bias_64, block_table_ptrs_ptr,
                                     block_table_stride_req, state_base_addrs_ptr, state_block_strides_ptr,
                                     state_elem_sizes_ptr, state_inner_sizes_ptr, state_conv_widths_ptr,
                                     state_group_indices_ptr, tile_idx, COPY_BLOCK_SIZE, TEMPORAL_TILES, TEMPORAL_REPLAY)
@@ -297,4 +309,5 @@ def run_accept(ctx, num_reqs, num_sampled, num_accepted_tokens, replay_accepted,
         HAS_REPLAY=replay_accepted is not None, MAMBA_BLOCK_SIZE=ctx.block_size, COPY_BLOCK_SIZE=1024,
         TEMPORAL_TILES=_TEMPORAL_TILES, TEMPORAL_REPLAY=temporal_replay, BLOCK_R=_block_r(num_reqs),
         HAS_DECODE_CKPT=has_decode_ckpt,
-        DECODE_CKPT_MAX_REQS=(decode_ckpt_slots.shape[1] if decode_ckpt_slots is not None else 0))
+        DECODE_CKPT_MAX_REQS=(decode_ckpt_slots.shape[1] if decode_ckpt_slots is not None else 0),
+        USE_REQ_BT=_USE_REQ_BT)

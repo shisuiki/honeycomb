@@ -214,6 +214,16 @@ def apply_gdn():
         mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
         y = torch.empty((n, self._q27_heads * 128), dtype=hidden_states.dtype, device=hidden_states.device)
         torch.ops.vllm.q27_gdn_core(hidden_states, mixed_qkvz, y, layer_name)
+        if (output is not None and output.dim() == 2 and output.shape[0] == n and output.shape[1] == 5120
+                and output.is_contiguous() and not self.out_proj.reduce_results and self.out_proj.bias is None
+                and getattr(self.out_proj, "q27_fp8_gdn_dp", False)):
+            torch.ops.vllm.q27_fp8_linear_dp(
+                output, y, self.out_proj.weight, self.out_proj.weight_scale_inv,
+                int(self.out_proj.sm70_fp8_qpn8_split_k), int(self.out_proj.sm70_fp8_qpn8_nacc),
+                bool(self.out_proj.sm70_fp8_qpn8_prefetch),
+                getattr(self.out_proj, "q27_fp8_native_args", None),
+            )
+            return output
         proj, _ = self.out_proj(y)
         if output is not None:
             output[:n] = proj
@@ -284,18 +294,27 @@ def apply_fp8():
     if getattr(cls, "_q27_fp8_patched", False):
         return
     pat = re.compile(r".*\.(in_proj_qkvz|qkv_proj|out_proj|o_proj|down_proj)$")
+    pat_dp_attn = re.compile(r".*\.self_attn\.o_proj$")
+    pat_dp_mlp = re.compile(r".*\.mlp\.down_proj$")
+    pat_dp_gdn = re.compile(r".*\.linear_attn\.out_proj$")
     orig_pw, orig_aw = cls.process_weights_after_loading, cls.apply_weights
     counter = {"n": 0}
 
     def process_weights_after_loading(self, layer):
         r = orig_pw(self, layer)
         w, sc = getattr(layer, "weight", None), getattr(layer, "weight_scale_inv", None)
-        if (pat.match(getattr(layer, "prefix", "") or "") and getattr(layer, "sm70_fp8_qpn8", False)
+        pfx = getattr(layer, "prefix", "") or ""
+        if (pat.match(pfx) and getattr(layer, "sm70_fp8_qpn8", False)
                 and getattr(layer, "sm70_fp8_turbomind", False) and not getattr(layer, "sm70_fp8_batch_tm", False)
                 and w is not None and sc is not None and w.dtype == torch.uint8 and w.dim() == 2
                 and sc.dtype == torch.float16 and sc.numel() == w.shape[1] and w.shape[1] % 64 == 0
                 and w.shape[0] % 32 == 0):
             layer.q27_fp8 = True
+            layer.q27_fp8_native_args = self.native_ops.arguments
+            is_target = (".layers." in pfx) and (".mtp." not in pfx) and (w.shape[1] == 5120)
+            layer.q27_fp8_dp_mlp = bool(is_target and pat_dp_mlp.match(pfx))
+            layer.q27_fp8_dp_attn = bool(is_target and pat_dp_attn.match(pfx))
+            layer.q27_fp8_gdn_dp = bool(is_target and pat_dp_gdn.match(pfx))
             counter["n"] += 1
             if counter["n"] == 1:
                 log.warning("q27fuse: FP8 projections on fp8_lin.cu over 1Cat's QPN8 codes (%s: codes %s, scales %s)",
@@ -311,9 +330,17 @@ def apply_fp8():
                 x2 = x2.contiguous()
             out2 = (output.reshape(-1, n) if output is not None
                     else torch.empty((x2.shape[0], n), device=x.device, dtype=x.dtype))
-            torch.ops.vllm.q27_fp8_linear(out2, x2, layer.weight, layer.weight_scale_inv,
-                                          int(layer.sm70_fp8_qpn8_split_k), int(layer.sm70_fp8_qpn8_nacc),
-                                          bool(layer.sm70_fp8_qpn8_prefetch), self.native_ops.arguments)
+            use_dp = (
+                output is None
+                and (
+                    getattr(layer, "q27_fp8_dp_mlp", False)
+                    or (getattr(layer, "q27_fp8_dp_attn", False) and torch.compiler.is_compiling())
+                )
+            )
+            op = torch.ops.vllm.q27_fp8_linear_dp if use_dp else torch.ops.vllm.q27_fp8_linear
+            op(out2, x2, layer.weight, layer.weight_scale_inv,
+               int(layer.sm70_fp8_qpn8_split_k), int(layer.sm70_fp8_qpn8_nacc),
+               bool(layer.sm70_fp8_qpn8_prefetch), self.native_ops.arguments)
             return out2.reshape(out_shape)
         return orig_aw(self, layer, x, bias, output)
 

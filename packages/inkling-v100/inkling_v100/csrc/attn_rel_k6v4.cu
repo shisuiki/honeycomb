@@ -7,17 +7,18 @@
 //   Total: 336 B/tok (1.524x KV layout over 512 B/tok FP8; exact 1.50x hybrid block sizing 64/96;
 //          2.4x+ combined with ELR!).
 //   Physical block `pg` (blk_stride >= 336 * page, always 16B-aligned for page % 16 == 0):
-//     Region 0 (K4_hi,   offset 0):          [page, H_kv, 64]  uint8  sign + top-3 mag bits (128 B/tok)
-//     Region 1 (K2_lo,   offset 128 * page): [page, H_kv, 32]  uint8  bottom-2 mag bits     (64 B/tok)
-//     Region 2 (V4,      offset 192 * page): [page, H_kv, 64]  uint8  sign + 3-bit mag      (128 B/tok)
-//     Region 3 (KV_meta, offset 320 * page): [page, H_kv, 4]   __half [k_rms, v_rms, 0, 0]  (16 B/tok)
+//     Region 0 (K4_hi,   offset 0):          [page, H_kv, 64]  uint8  byte-paired FP6 E2M3 top-4b (128 B/tok)
+//     Region 1 (K2_lo,   offset 128 * page): [page, H_kv, 32]  uint8  byte-paired FP6 E2M3 bot-2b (64 B/tok)
+//     Region 2 (V4,      offset 192 * page): [page, H_kv, 64]  uint8  byte-paired 4b Lloyd-Max    (128 B/tok)
+//     Region 3 (KV_meta, offset 320 * page): [page, H_kv, 4]   __half [k_rms, v_rms, 0, 0]        (16 B/tok)
 //
 // Key Volta sm_70 design:
 //   - Full 128-dim randomized Walsh-Hadamard transform (H_128 * D_K for K/Q, H_128 * D_V for V/O):
 //       * Q is rotated ONCE at CTA/warp start -> works seamlessly on raw target Q, prefill Q, & DFly2 Q!
 //       * K6, V4, and optional ExactVPool FP8 tiles are stored in rotated domain -> ZERO butterflies in QK/PV!
 //       * O is unrotated ONCE in epilogue via in-register 7-stage warp H_128 butterfly + D_V flip!
-//   - Zero-SMEM warp-shuffle symmetric sphere S^{127} Lloyd-Max LUTs (64-level K6, 16-level V4).
+//   - Zero-SHFL pure-ALU IEEE-aligned FP6 E2M3 K6 (30.82 dB SQNR, decoded at 2^-15, scale folded into sl2/qk_scale)
+//     + Zero-SHFL FP16x2 odd Deg-5 polynomial V4 (20.185 dB SQNR, -0.010 dB from exact Lloyd-Max).
 //   - Scalar k_rms / v_rms folded ONCE in Softmax -> ZERO HMUL2 & ZERO V_scale loads in QK/PV loops!
 //   - Optional Exact-FP8 Sinks + Recent Window pool (ExactVPool, ETILE=16 sub-tile, 64-bit K4_hi sig).
 
@@ -51,39 +52,20 @@ constexpr float LOG2E = 1.4426950408889634f;
 constexpr float LN2 = 0.6931471805599453f;
 constexpr float INV_SQRT128 = 0.08838834764831845f;
 
-// Exact sphere S^{127} Lloyd-Max positive half centroids & boundaries (converged < 1e-11, MSE_6b = 0.000635 < FP8!)
-__device__ __constant__ uint16_t C_LUT6_H16[32] = {
-    0x27acu, 0x2dc5u, 0x30d4u, 0x32cbu, 0x3464u, 0x3565u, 0x366bu, 0x3774u,
-    0x3841u, 0x38cbu, 0x3957u, 0x39e7u, 0x3a7au, 0x3b11u, 0x3bacu, 0x3c26u,
-    0x3c79u, 0x3ccfu, 0x3d29u, 0x3d86u, 0x3de8u, 0x3e50u, 0x3ebdu, 0x3f33u,
-    0x3fb1u, 0x401du, 0x406au, 0x40c0u, 0x4124u, 0x419du, 0x423cu, 0x432fu,
-};
+// IEEE-aligned FP6 E2M3 K6 constants (30.82 dB Gaussian SQNR, exact IEEE FP16 bit-shift decode at 2^-15)
+constexpr float E2M3_SC = 0.25744337f;
+constexpr float INV_E2M3_SC = 3.8843496f;
+constexpr float E2M3_DEQ_SCALE = 8435.9043f;  // E2M3_SC * 32768.0f
+constexpr float E2M3_SMEM_SCALE = 2.059547f;  // E2M3_SC * 8.0f (after * 4096.0 in sK)
 
-__device__ __constant__ float C_LUT6_F32[32] = {
-    0.0299725f, 0.0901607f, 0.1509166f, 0.2123216f, 0.2743755f, 0.3372397f, 0.4010772f, 0.4658879f,
-    0.5318324f, 0.5990744f, 0.6676137f, 0.7376099f, 0.8093866f, 0.8831084f, 0.9589336f, 1.0371852f,
-    1.1181861f, 1.2022588f, 1.2897254f, 1.3810627f, 1.4769140f, 1.5779209f, 1.6850275f, 1.7995117f,
-    1.9229428f, 2.0575116f, 2.2064455f, 2.3746119f, 2.5699029f, 2.8068285f, 3.1164274f, 3.5927253f,
-};
-
-__device__ __constant__ float C_BND6_F32[32] = {
-    0.0600666f, 0.1205387f, 0.1816191f, 0.2433485f, 0.3058076f, 0.3691584f, 0.4334825f, 0.4988602f,
-    0.5654534f, 0.6333441f, 0.7026117f, 0.7734982f, 0.8462475f, 0.9210210f, 0.9980594f, 1.0776857f,
-    1.1602225f, 1.2459922f, 1.3353941f, 1.4289885f, 1.5274174f, 1.6314741f, 1.7422695f, 1.8612272f,
-    1.9902272f, 2.1319785f, 2.2905288f, 2.4722574f, 2.6883657f, 2.9616280f, 3.3545763f, 1e30f,
-};
-
-__device__ __constant__ uint16_t C_LUT4_H16[8] = {
-    0x300du, 0x3621u, 0x3931u, 0x3b73u, 0x3cf7u, 0x3e63u, 0x4014u, 0x415eu,
-};
-
-__device__ __constant__ float C_LUT4_F32[8] = {
-    0.1265683f, 0.3829876f, 0.6489254f, 0.9312544f, 1.2408714f, 1.5970197f, 2.0388503f, 2.6826563f,
-};
-
-__device__ __constant__ float C_BND4_F32[8] = {
-    0.2547779f, 0.5159565f, 0.7900899f, 1.0860629f, 1.4189456f, 1.8179350f, 2.3607533f, 1e30f,
-};
+// Exact sphere S^{127} 4-bit Lloyd-Max positive boundaries (pure register compares, zero SHFL)
+constexpr float C_BND4_0 = 0.2547779f;
+constexpr float C_BND4_1 = 0.5159565f;
+constexpr float C_BND4_2 = 0.7900899f;
+constexpr float C_BND4_3 = 1.0860629f;
+constexpr float C_BND4_4 = 1.4189456f;
+constexpr float C_BND4_5 = 1.8179350f;
+constexpr float C_BND4_6 = 2.3607533f;
 
 // ---- Volta sm_70 primitives ----
 __device__ __forceinline__ void mma_rc(float* d, unsigned a0, unsigned a1, unsigned b0, unsigned b1) {
@@ -142,8 +124,19 @@ __device__ __forceinline__ uint64_t ldg64(const void* p) {
 
 __device__ __forceinline__ uint64_t encode_sig(uint64_t raw) { return raw ? raw : 1ULL; }
 
+__device__ __forceinline__ unsigned hadd2u(unsigned a, unsigned b) {
+  __half2 r = __hadd2(*reinterpret_cast<__half2*>(&a), *reinterpret_cast<__half2*>(&b));
+  return *reinterpret_cast<unsigned*>(&r);
+}
+
 __device__ __forceinline__ unsigned hmul2u(unsigned a, unsigned b) {
   __half2 r = __hmul2(*reinterpret_cast<__half2*>(&a), *reinterpret_cast<__half2*>(&b));
+  return *reinterpret_cast<unsigned*>(&r);
+}
+
+__device__ __forceinline__ unsigned hfma2u(unsigned a, unsigned b, unsigned c) {
+  __half2 r = __hfma2(*reinterpret_cast<__half2*>(&a), *reinterpret_cast<__half2*>(&b),
+                      *reinterpret_cast<__half2*>(&c));
   return *reinterpret_cast<unsigned*>(&r);
 }
 
@@ -241,56 +234,67 @@ __device__ __forceinline__ uint8_t f32_to_e4m3_u8(float x) {
   return static_cast<uint8_t>(sign | code);
 }
 
-// Zero-SMEM warp-shuffle 6-bit K6 decoder: 4 elements from hi16 (4x4b) + lo8 (4x2b) -> two fp16x2
-__device__ __forceinline__ void k6x4_to_h2(unsigned hi16, unsigned lo8, unsigned lut6_mag_reg,
-                                           unsigned& b0, unsigned& b1) {
-  auto dec1 = [&](unsigned h4, unsigned l2) -> unsigned {
-    const unsigned mag_idx = ((h4 & 7u) << 2) | (l2 & 3u);
-    const unsigned mag = __shfl_sync(0xffffffffu, lut6_mag_reg, mag_idx);
-    return mag ^ ((h4 & 8u) << 12);
-  };
-  const unsigned e0 = dec1(hi16 & 0xFu, lo8);
-  const unsigned e1 = dec1((hi16 >> 4) & 0xFu, lo8 >> 2);
-  const unsigned e2 = dec1((hi16 >> 8) & 0xFu, lo8 >> 4);
-  const unsigned e3 = dec1((hi16 >> 12) & 0xFu, lo8 >> 6);
-  b0 = e0 | (e1 << 16);
-  b1 = e2 | (e3 << 16);
+// Zero-SHFL pure-ALU IEEE-aligned FP6 E2M3 decoder:
+// Byte-paired hi16 = hi4[0] | (hi4[2] << 4) | (hi4[1] << 8) | (hi4[3] << 12)
+// Byte-paired lo8  = lo2[0] | (lo2[2] << 2) | (lo2[1] << 4) | (lo2[3] << 6)
+// Outputs exact IEEE FP16x2 values at scale 2^-15 (b0 = [e0, e1], b1 = [e2, e3]).
+__device__ __forceinline__ void k6x4_to_h2(unsigned hi16, unsigned lo8, unsigned& b0, unsigned& b1) {
+  const unsigned hp = __byte_perm(hi16, 0u, 0x4140);
+  const unsigned lp = (lo8 & 0xFu) | ((lo8 & 0xF0u) << 12);
+  b0 = ((hp & 0x00080008u) << 12) | ((hp & 0x00070007u) << 9) | ((lp & 0x00030003u) << 7);
+  b1 = ((hp & 0x00800080u) << 8)  | ((hp & 0x00700070u) << 5) | ((lp & 0x000C000Cu) << 5);
 }
 
-// Zero-SMEM warp-shuffle 4-bit V4 decoder: 4 elements from v16 (4x4b) -> two fp16x2
-__device__ __forceinline__ void v4x4_to_h2(unsigned v16, unsigned lut4_mag_reg, unsigned& b0, unsigned& b1) {
-  auto dec1 = [&](unsigned v4) -> unsigned {
-    const unsigned mag = __shfl_sync(0xffffffffu, lut4_mag_reg, v4 & 7u);
-    return mag ^ ((v4 & 8u) << 12);
-  };
-  const unsigned e0 = dec1(v16 & 0xFu);
-  const unsigned e1 = dec1((v16 >> 4) & 0xFu);
-  const unsigned e2 = dec1((v16 >> 8) & 0xFu);
-  const unsigned e3 = dec1((v16 >> 12) & 0xFu);
-  b0 = e0 | (e1 << 16);
-  b1 = e2 | (e3 << 16);
+// Zero-SHFL 0x3C40 FP16x2 odd Deg-5 polynomial V4 pair decoder (20.185 dB, -0.010 dB from exact Lloyd-Max)
+__device__ __forceinline__ unsigned v4_pair_to_h2(unsigned mag_h2, unsigned sgn_h2) {
+  constexpr unsigned C1 = 0x401E401Eu;
+  constexpr unsigned C3 = 0x31E531E5u;
+  constexpr unsigned C5 = 0x3AAC3AACu;
+  constexpr unsigned NEG1 = 0xBC00BC00u;
+  constexpr unsigned BIAS = 0x3C403C40u;
+  const unsigned u = hadd2u((mag_h2 << 7) | BIAS, NEG1);
+  const unsigned u2 = hmul2u(u, u);
+  const unsigned p = hfma2u(u2, hfma2u(u2, C5, C3), C1);
+  return hmul2u(p, u) ^ sgn_h2;
 }
 
-// Branchless 5-step warp-shuffle binary search into 32 positive K6 levels
-__device__ __forceinline__ unsigned quant_k6_code(float z, float bnd6_reg) {
+// Zero-SHFL 4-bit V4 decoder: byte-paired v16 = v0 | (v2 << 4) | (v1 << 8) | (v3 << 12) -> two fp16x2
+__device__ __forceinline__ void v4x4_to_h2(unsigned v16, unsigned& b0, unsigned& b1) {
+  const unsigned vp = __byte_perm(v16, 0u, 0x4140);
+  b0 = v4_pair_to_h2(vp & 0x00070007u, (vp & 0x00080008u) << 12);
+  b1 = v4_pair_to_h2((vp & 0x00700070u) >> 4, (vp & 0x00800080u) << 8);
+}
+
+// Branchless pure-ALU RNE IEEE-aligned FP6 E2M3 encoder (zero SHFL)
+__device__ __forceinline__ unsigned quant_k6_e2m3(float z) {
   const unsigned sgn = (z < 0.0f) ? 32u : 0u;
-  const float a = fabsf(z);
-  unsigned lo = (a >= __shfl_sync(0xffffffffu, bnd6_reg, 15)) ? 16u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd6_reg, lo + 7u)) ? 8u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd6_reg, lo + 3u)) ? 4u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd6_reg, lo + 1u)) ? 2u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd6_reg, lo)) ? 1u : 0u;
-  return sgn | lo;
+  const float a = fminf(fabsf(z) * INV_E2M3_SC, 15.0f);
+  unsigned code;
+  if (a < 2.0f) {
+    code = (unsigned)__float2int_rn(a * 4.0f);
+  } else {
+    const uint32_t u = __float_as_uint(a);
+    const uint32_t rounded = u + 0x7FFFFu + ((u >> 20) & 1u);
+    const unsigned e = (rounded >> 23) - 127u;
+    const unsigned m = (rounded >> 20) & 7u;
+    const unsigned em = (e << 3) | m;
+    code = (em > 31u) ? 31u : em;
+  }
+  return sgn | code;
 }
 
-// Branchless 3-step warp-shuffle binary search into 8 positive V4 levels
-__device__ __forceinline__ unsigned quant_v4_code(float z, float bnd4_reg) {
+// Pure register compares against exact S^{127} 4-bit Lloyd-Max boundaries (zero SHFL)
+__device__ __forceinline__ unsigned quant_v4_code(float z) {
   const unsigned sgn = (z < 0.0f) ? 8u : 0u;
   const float a = fabsf(z);
-  unsigned lo = (a >= __shfl_sync(0xffffffffu, bnd4_reg, 3)) ? 4u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd4_reg, lo + 1u)) ? 2u : 0u;
-  lo += (a >= __shfl_sync(0xffffffffu, bnd4_reg, lo)) ? 1u : 0u;
-  return sgn | lo;
+  unsigned c = (a >= C_BND4_0) ? 1u : 0u;
+  c += (a >= C_BND4_1) ? 1u : 0u;
+  c += (a >= C_BND4_2) ? 1u : 0u;
+  c += (a >= C_BND4_3) ? 1u : 0u;
+  c += (a >= C_BND4_4) ? 1u : 0u;
+  c += (a >= C_BND4_5) ? 1u : 0u;
+  c += (a >= C_BND4_6) ? 1u : 0u;
+  return sgn | c;
 }
 
 template <int M_WARPS, int T_WARPS>
@@ -354,18 +358,17 @@ k_ink_k6v4_scatter_write(
     apply_signs4(a0, a1, a2, a3, rademacher4_bits(seed_k, h, lane));
     fwht128_warp<true>(a0, a1, a2, a3, lane);
 
-    const float bnd6_reg = C_BND6_F32[lane];
-    const unsigned c0 = quant_k6_code(a0 * inv_rms, bnd6_reg);
-    const unsigned c1 = quant_k6_code(a1 * inv_rms, bnd6_reg);
-    const unsigned c2 = quant_k6_code(a2 * inv_rms, bnd6_reg);
-    const unsigned c3 = quant_k6_code(a3 * inv_rms, bnd6_reg);
+    const unsigned c0 = quant_k6_e2m3(a0 * inv_rms);
+    const unsigned c1 = quant_k6_e2m3(a1 * inv_rms);
+    const unsigned c2 = quant_k6_e2m3(a2 * inv_rms);
+    const unsigned c3 = quant_k6_e2m3(a3 * inv_rms);
 
-    const unsigned h0 = ((c0 & 32u) >> 2) | ((c0 & 31u) >> 2);
-    const unsigned h1 = ((c1 & 32u) >> 2) | ((c1 & 31u) >> 2);
-    const unsigned h2 = ((c2 & 32u) >> 2) | ((c2 & 31u) >> 2);
-    const unsigned h3 = ((c3 & 32u) >> 2) | ((c3 & 31u) >> 2);
-    const uint16_t hi_h = (uint16_t)((h0 | (h1 << 4)) | ((h2 | (h3 << 4)) << 8));
-    const uint8_t lo_b = (uint8_t)((c0 & 3u) | ((c1 & 3u) << 2) | ((c2 & 3u) << 4) | ((c3 & 3u) << 6));
+    const unsigned h0 = (c0 >> 2) & 0xFu;
+    const unsigned h1 = (c1 >> 2) & 0xFu;
+    const unsigned h2 = (c2 >> 2) & 0xFu;
+    const unsigned h3 = (c3 >> 2) & 0xFu;
+    const uint16_t hi_h = (uint16_t)(h0 | (h2 << 4) | (h1 << 8) | (h3 << 12));
+    const uint8_t lo_b = (uint8_t)((c0 & 3u) | ((c2 & 3u) << 2) | ((c1 & 3u) << 4) | ((c3 & 3u) << 6));
 
     *reinterpret_cast<uint16_t*>(blk_ptr + (off * HKV_INK + h) * 64 + lane * 2) = hi_h;
     blk_ptr[(int64_t)page * HKV_INK * 64 + (off * HKV_INK + h) * 32 + lane] = lo_b;
@@ -469,12 +472,11 @@ k_ink_k6v4_scatter_write(
     apply_signs4(a0, a1, a2, a3, rademacher4_bits(seed_v, h, lane));
     fwht128_warp<true>(a0, a1, a2, a3, lane);
 
-    const float bnd4_reg = C_BND4_F32[lane & 7];
-    const unsigned u0 = quant_v4_code(a0 * inv_rms, bnd4_reg);
-    const unsigned u1 = quant_v4_code(a1 * inv_rms, bnd4_reg);
-    const unsigned u2 = quant_v4_code(a2 * inv_rms, bnd4_reg);
-    const unsigned u3 = quant_v4_code(a3 * inv_rms, bnd4_reg);
-    const uint16_t packed = (uint16_t)((u0 | (u1 << 4)) | ((u2 | (u3 << 4)) << 8));
+    const unsigned u0 = quant_v4_code(a0 * inv_rms);
+    const unsigned u1 = quant_v4_code(a1 * inv_rms);
+    const unsigned u2 = quant_v4_code(a2 * inv_rms);
+    const unsigned u3 = quant_v4_code(a3 * inv_rms);
+    const uint16_t packed = (uint16_t)(u0 | (u2 << 4) | (u1 << 8) | (u3 << 12));
 
     *reinterpret_cast<uint16_t*>(blk_ptr + (int64_t)page * HKV_INK * 96 + (off * HKV_INK + h) * 64 + lane * 2) = packed;
     if (lane == 0) {
@@ -668,9 +670,6 @@ k_rel_k6v4_dec(
   }
   __syncthreads();
 
-  const unsigned lut6_mag_reg = (unsigned)C_LUT6_H16[lane];
-  const unsigned lut4_mag_reg = (unsigned)C_LUT4_H16[lane & 7];
-
   const int qp = (lane >> 2) & 3;
   const int hi = (lane >> 4) & 1;
   const int l3 = lane & 3;
@@ -720,15 +719,21 @@ k_rel_k6v4_dec(
   auto get_pg = [&](int pi) -> int64_t { return (int64_t)(pi < TBS ? Ts[pi] : tb[pi]); };
 
   auto check_exact_sub = [&](int64_t pg, int s_off) -> int {
-    if constexpr (!USE_EXACT_POOL) return -1;
-    const int sub_id = (int)pg * sub_per_blk + (s_off >> 4);
-    const int cand = exact_map[sub_id];
-    if (cand >= 0) {
-      const uint8_t* k0_ptr = kv_base + pg * blk_stride + (int64_t)(s_off & ~15) * k4_st;
-      const uint64_t es = exact_sig[cand];
-      if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) return cand;
+    if constexpr (!USE_EXACT_POOL) {
+      return -1;
+    } else {
+      int eslot = -1;
+      if (lane == 0) {
+        const int sub_id = (int)pg * sub_per_blk + (s_off >> 4);
+        const int cand = exact_map[sub_id];
+        if (cand >= 0) {
+          const uint8_t* k0_ptr = kv_base + pg * blk_stride + (int64_t)(s_off & ~15) * k4_st;
+          const uint64_t es = exact_sig[cand];
+          if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) eslot = cand;
+        }
+      }
+      return __shfl_sync(0xffffffffu, eslot, 0);
     }
-    return -1;
   };
 
   uint4 kr_hi[4];
@@ -856,7 +861,7 @@ k_rel_k6v4_dec(
     Vnw[lane] = vn_reg;
     __syncwarp();
 
-    // ---- QK (6-bit Lloyd-Max K6 via zero-SMEM warp-shuffle LUT, 0 HMUL2!) ----
+    // ---- QK (zero-SHFL pure-ALU FP6 E2M3 decode at 2^-15; E2M3_DEQ_SCALE folded into sl2!) ----
     float sa[8], sb[8];
 #pragma unroll
     for (int e = 0; e < 8; e++) { sa[e] = 0.f; sb[e] = 0.f; }
@@ -867,12 +872,12 @@ k_rel_k6v4_dec(
 #pragma unroll
       for (int j = 0; j < 4; j++) {
         const unsigned hi_w = hw[j];
-        const unsigned lo_16 = (j & 1) ? (lw[j >> 1] >> 16) : (lw[j >> 1] & 0xFFFFu);
+        const unsigned lo_16 = lw[j >> 1] >> ((j & 1) ? 16 : 0);
         unsigned b0, b1;
-        k6x4_to_h2(hi_w & 0xFFFFu, lo_16 & 0xFFu, lut6_mag_reg, b0, b1);
+        k6x4_to_h2(hi_w, lo_16, b0, b1);
         const uint2 a0 = *reinterpret_cast<const uint2*>(qrow + 32 * i + 8 * j);
         mma_rc((j & 1) ? sb : sa, a0.x, a0.y, b0, b1);
-        k6x4_to_h2(hi_w >> 16, lo_16 >> 8, lut6_mag_reg, b0, b1);
+        k6x4_to_h2(hi_w >> 16, lo_16 >> 8, b0, b1);
         const uint2 a1 = *reinterpret_cast<const uint2*>(qrow + 32 * i + 8 * j + 4);
         mma_rc((j & 1) ? sb : sa, a1.x, a1.y, b0, b1);
       }
@@ -982,7 +987,7 @@ k_rel_k6v4_dec(
     *reinterpret_cast<__half2*>(Pw + (r0 + 2) * PS + pc + 4) = __floats2half2_rn(sa[6] * vn4, sa[7] * vn5);
     __syncwarp();
 
-    // ---- PV: two 16-token sub-tiles (ExactVPool FP8 or zero-HMUL2 V4 Lloyd-Max!) ----
+    // ---- PV: two 16-token sub-tiles (ExactVPool FP8 or zero-SHFL FP16x2 Deg-5 poly V4!) ----
     auto pv_half = [&](int base_i, bool is_ex) {
       if (is_ex) {
 #pragma unroll
@@ -1002,10 +1007,10 @@ k_rel_k6v4_dec(
           const uint2 a = *reinterpret_cast<const uint2*>(Pw + arow * PS + 4 * (base_i + i));
           const unsigned wx = vr[base_i + i].x, wy = vr[base_i + i].y;
           unsigned b0, b1;
-          v4x4_to_h2(wx & 0xFFFFu, lut4_mag_reg, b0, b1); mma_rr(o[0], a.x, a.y, b0, b1);
-          v4x4_to_h2(wx >> 16,     lut4_mag_reg, b0, b1); mma_rr(o[1], a.x, a.y, b0, b1);
-          v4x4_to_h2(wy & 0xFFFFu, lut4_mag_reg, b0, b1); mma_rr(o[2], a.x, a.y, b0, b1);
-          v4x4_to_h2(wy >> 16,     lut4_mag_reg, b0, b1); mma_rr(o[3], a.x, a.y, b0, b1);
+          v4x4_to_h2(wx,       b0, b1); mma_rr(o[0], a.x, a.y, b0, b1);
+          v4x4_to_h2(wx >> 16, b0, b1); mma_rr(o[1], a.x, a.y, b0, b1);
+          v4x4_to_h2(wy,       b0, b1); mma_rr(o[2], a.x, a.y, b0, b1);
+          v4x4_to_h2(wy >> 16, b0, b1); mma_rr(o[3], a.x, a.y, b0, b1);
         }
       }
     };
@@ -1417,12 +1422,9 @@ k_ink_k6v4_pf_wmma(
     }
   }
 
-  const float lut6_f = C_LUT6_F32[lane];
-  const float lut4_f = C_LUT4_F32[lane & 7];
-
   const int wpos_lo = past + tok0;
   const int wpos_hi = past + min(tok0 + 15, eff_q_len - 1);
-  const float qk_scale = scale * LOG2E;
+  const float qk_scale = scale * E2M3_SMEM_SCALE * LOG2E;
 
   const int srow = lane >> 1, shalf = lane & 1;
   const int stok = tok0 + srow, spos = past + stok;
@@ -1443,7 +1445,7 @@ k_ink_k6v4_pf_wmma(
   constexpr int64_t v4_st = HKV_INK * 64;
   constexpr int64_t meta_st = HKV_INK * 8;
 
-  // Stage rotated K6 -> sK (scale 1.0) and rotated V4/ExactVPool -> sV (scale 1.0) warp-per-row!
+  // Stage rotated K6 -> sK (scale 1 / E2M3_SMEM_SCALE) and rotated V4/ExactVPool -> sV (scale 1.0) warp-per-row!
   auto stage_tile = [&](int n) {
     for (int row = warp; row < BN; row += NW) {
       const int key = n * BN + row;
@@ -1458,52 +1460,63 @@ k_ink_k6v4_pf_wmma(
           valid_blk = true;
         }
       }
-      __half2* kd = reinterpret_cast<__half2*>(sK + row * LDK + lane * 4);
-      __half2* vd = reinterpret_cast<__half2*>(sV + row * LDK + lane * 4);
+      uint2* kd = reinterpret_cast<uint2*>(sK + row * LDK + lane * 4);
+      uint2* vd = reinterpret_cast<uint2*>(sV + row * LDK + lane * 4);
       if (!valid_blk) {
-        kd[0] = __floats2half2_rn(0.f, 0.f); kd[1] = __floats2half2_rn(0.f, 0.f);
-        vd[0] = __floats2half2_rn(0.f, 0.f); vd[1] = __floats2half2_rn(0.f, 0.f);
+        *kd = make_uint2(0u, 0u);
+        *vd = make_uint2(0u, 0u);
       } else {
         const uint8_t* blk_p = kv_base + pg * blk_stride;
-        const uint8_t* mp = blk_p + r3_off + (int64_t)slot * meta_st + (int64_t)kvh * 8;
-        const float k_rms = __half2float(__ushort_as_half(ldg2(mp)));
-        const float v_rms = __half2float(__ushort_as_half(ldg2(mp + 2)));
 
-        // K6 decode (4 elements per lane via warp-shuffle LUT * k_rms)
+        // Issue K6 loads upfront so they overlap with lane-0 metadata + ExactVPool probe!
         const unsigned hi_h = (unsigned)ldg2(blk_p + (int64_t)slot * k4_st + (int64_t)kvh * 64 + lane * 2);
         const unsigned lo_b = (unsigned)ldg1(blk_p + r1_off + (int64_t)slot * k2_st + (int64_t)kvh * 32 + lane);
-        auto dec_k6 = [&](unsigned h4, unsigned l2) -> float {
-          const float mag = __shfl_sync(0xffffffffu, lut6_f, ((h4 & 7u) << 2) | (l2 & 3u));
-          return ((h4 & 8u) ? -mag : mag) * k_rms;
-        };
-        kd[0] = __floats2half2_rn(dec_k6(hi_h & 0xFu, lo_b), dec_k6((hi_h >> 4) & 0xFu, lo_b >> 2));
-        kd[1] = __floats2half2_rn(dec_k6((hi_h >> 8) & 0xFu, lo_b >> 4), dec_k6((hi_h >> 12) & 0xFu, lo_b >> 6));
 
-        // V decode (ExactVPool FP8 or V4 Lloyd-Max * v_rms)
+        // Only lane 0 loads packed [k_rms, v_rms] and probes ExactVPool, then broadcasts across the warp!
+        unsigned kv_rms = 0u;
         int eslot = -1;
-        if constexpr (USE_EXACT_POOL) {
-          const int sub_id = (int)pg * sub_per_blk + (slot >> 4);
-          const int cand = exact_map[sub_id];
-          if (cand >= 0) {
-            const uint8_t* k0_ptr = blk_p + (int64_t)(slot & ~15) * k4_st;
-            const uint64_t es = exact_sig[cand];
-            if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) eslot = cand;
+        if (lane == 0) {
+          const uint8_t* mp = blk_p + r3_off + (int64_t)slot * meta_st + (int64_t)kvh * 8;
+          kv_rms = ldg4(mp);
+          if constexpr (USE_EXACT_POOL) {
+            const int sub_id = (int)pg * sub_per_blk + (slot >> 4);
+            const int cand = exact_map[sub_id];
+            if (cand >= 0) {
+              const uint8_t* k0_ptr = blk_p + (int64_t)(slot & ~15) * k4_st;
+              const uint64_t es = exact_sig[cand];
+              if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) eslot = cand;
+            }
           }
         }
+
+        // K6 decode (zero-SHFL FP6 E2M3 -> * 4096.0 -> * h_krms; E2M3_SMEM_SCALE folded into qk_scale!)
+        unsigned kb0, kb1;
+        k6x4_to_h2(hi_h, lo_b, kb0, kb1);
+        constexpr unsigned H4096 = 0x6C006C00u;
+        kb0 = hmul2u(kb0, H4096);
+        kb1 = hmul2u(kb1, H4096);
+
+        kv_rms = __shfl_sync(0xffffffffu, kv_rms, 0);
+        if constexpr (USE_EXACT_POOL) {
+          eslot = __shfl_sync(0xffffffffu, eslot, 0);
+        }
+        const unsigned h_krms = __byte_perm(kv_rms, kv_rms, 0x1010);
+        const unsigned h_vrms = __byte_perm(kv_rms, kv_rms, 0x3232);
+        *kd = make_uint2(hmul2u(kb0, h_krms), hmul2u(kb1, h_krms));
+
+        // V decode (ExactVPool FP8 or zero-SHFL FP16x2 Deg-5 poly V4 * h_vrms)
         if (eslot >= 0) {
           const unsigned ew = ldg4(exact_v + (((int64_t)eslot * ETILE + (slot & 15)) * HKV_INK + kvh) * HD + lane * 4);
           unsigned lo_h2, hi_h2;
           e4m3x4_unit(ew, lo_h2, hi_h2);
-          *reinterpret_cast<unsigned*>(&vd[0]) = lo_h2;
-          *reinterpret_cast<unsigned*>(&vd[1]) = hi_h2;
+          *vd = make_uint2(lo_h2, hi_h2);
         } else {
           const unsigned vh = (unsigned)ldg2(blk_p + r2_off + (int64_t)slot * v4_st + (int64_t)kvh * 64 + lane * 2);
-          auto dec_v4 = [&](unsigned v4) -> float {
-            const float mag = __shfl_sync(0xffffffffu, lut4_f, v4 & 7u);
-            return ((v4 & 8u) ? -mag : mag) * v_rms;
-          };
-          vd[0] = __floats2half2_rn(dec_v4(vh & 0xFu), dec_v4((vh >> 4) & 0xFu));
-          vd[1] = __floats2half2_rn(dec_v4((vh >> 8) & 0xFu), dec_v4((vh >> 12) & 0xFu));
+          unsigned vb0, vb1;
+          v4x4_to_h2(vh, vb0, vb1);
+          vb0 = hmul2u(vb0, h_vrms);
+          vb1 = hmul2u(vb1, h_vrms);
+          *vd = make_uint2(vb0, vb1);
         }
       }
     }
@@ -1809,9 +1822,6 @@ k_dfly2_k6v4_ctx_attn(
   }
   __syncthreads();
 
-  const unsigned lut6_mag_reg = (unsigned)C_LUT6_H16[lane];
-  const unsigned lut4_mag_reg = (unsigned)C_LUT4_H16[lane & 7];
-
   const int qp = (lane >> 2) & 3, hi = (lane >> 4) & 1, l3 = lane & 3;
   const int arow = l3 + 4 * hi, r0 = (lane & 1) + 4 * hi, c0 = lane & 2;
   const int ktok = 8 * qp + arow, vdim = 32 * qp + 16 * hi;
@@ -1834,14 +1844,20 @@ k_dfly2_k6v4_ctx_attn(
 
   auto get_pg = [&](int pi) -> int64_t { return (int64_t)(pi < TBS ? Ts[pi] : tb[pi]); };
   auto check_exact_sub = [&](int64_t pg, int s_off) -> int {
-    if constexpr (!USE_EXACT_POOL) return -1;
-    const int cand = exact_map[(int)pg * sub_per_blk + (s_off >> 4)];
-    if (cand >= 0) {
-      const uint8_t* k0_ptr = kv_base + pg * blk_stride + (int64_t)(s_off & ~15) * k4_st;
-      const uint64_t es = exact_sig[cand];
-      if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) return cand;
+    if constexpr (!USE_EXACT_POOL) {
+      return -1;
+    } else {
+      int eslot = -1;
+      if (lane == 0) {
+        const int cand = exact_map[(int)pg * sub_per_blk + (s_off >> 4)];
+        if (cand >= 0) {
+          const uint8_t* k0_ptr = kv_base + pg * blk_stride + (int64_t)(s_off & ~15) * k4_st;
+          const uint64_t es = exact_sig[cand];
+          if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) eslot = cand;
+        }
+      }
+      return __shfl_sync(0xffffffffu, eslot, 0);
     }
-    return -1;
   };
 
   uint4 kr_hi[4], vr[8];
@@ -1951,12 +1967,12 @@ k_dfly2_k6v4_ctx_attn(
 #pragma unroll
       for (int j = 0; j < 4; j++) {
         const unsigned hi_w = hw[j];
-        const unsigned lo_16 = (j & 1) ? (lw[j >> 1] >> 16) : (lw[j >> 1] & 0xFFFFu);
+        const unsigned lo_16 = lw[j >> 1] >> ((j & 1) ? 16 : 0);
         unsigned b0, b1;
-        k6x4_to_h2(hi_w & 0xFFFFu, lo_16 & 0xFFu, lut6_mag_reg, b0, b1);
+        k6x4_to_h2(hi_w, lo_16, b0, b1);
         const uint2 a0 = *reinterpret_cast<const uint2*>(qrow + 32 * i + 8 * j);
         mma_rc((j & 1) ? sb : sa, a0.x, a0.y, b0, b1);
-        k6x4_to_h2(hi_w >> 16, lo_16 >> 8, lut6_mag_reg, b0, b1);
+        k6x4_to_h2(hi_w >> 16, lo_16 >> 8, b0, b1);
         const uint2 a1 = *reinterpret_cast<const uint2*>(qrow + 32 * i + 8 * j + 4);
         mma_rc((j & 1) ? sb : sa, a1.x, a1.y, b0, b1);
       }
@@ -2034,10 +2050,10 @@ k_dfly2_k6v4_ctx_attn(
           const uint2 a = *reinterpret_cast<const uint2*>(Pw + arow * PS + 4 * (base_i + i));
           const unsigned wx = vr[base_i + i].x, wy = vr[base_i + i].y;
           unsigned b0, b1;
-          v4x4_to_h2(wx & 0xFFFFu, lut4_mag_reg, b0, b1); mma_rr(o[0], a.x, a.y, b0, b1);
-          v4x4_to_h2(wx >> 16,     lut4_mag_reg, b0, b1); mma_rr(o[1], a.x, a.y, b0, b1);
-          v4x4_to_h2(wy & 0xFFFFu, lut4_mag_reg, b0, b1); mma_rr(o[2], a.x, a.y, b0, b1);
-          v4x4_to_h2(wy >> 16,     lut4_mag_reg, b0, b1); mma_rr(o[3], a.x, a.y, b0, b1);
+          v4x4_to_h2(wx,       b0, b1); mma_rr(o[0], a.x, a.y, b0, b1);
+          v4x4_to_h2(wx >> 16, b0, b1); mma_rr(o[1], a.x, a.y, b0, b1);
+          v4x4_to_h2(wy,       b0, b1); mma_rr(o[2], a.x, a.y, b0, b1);
+          v4x4_to_h2(wy >> 16, b0, b1); mma_rr(o[3], a.x, a.y, b0, b1);
         }
       }
     };
@@ -2293,7 +2309,7 @@ void attn_rel_k6v4_dec_forward(
   const int E_pad = (int)rel_logits.size(2);
   const int E = E_pad - 256;
   const int pshift = page_shift_of((int)page);
-  const float sl2 = (float)(softmax_scale * (double)LOG2E);
+  const float sl2 = (float)(softmax_scale * (double)LOG2E * (double)E2M3_DEQ_SCALE);
   const float vsc_final = INV_SQRT128;
   const bool rel_al4 = (((uintptr_t)rel_logits.data_ptr() & 3u) == 0u) && ((rel_logits.stride(0) & 1) == 0) && ((rel_logits.stride(1) & 1) == 0);
   const bool gate_al4 = (((uintptr_t)gate.data_ptr() & 3u) == 0u) && ((gate.stride(0) & 1) == 0);
@@ -2449,7 +2465,7 @@ void dfly2_k6v4_ctx_attn_forward(
   const at::cuda::CUDAGuard guard(q.device());
   const cudaStream_t st = at::cuda::getCurrentCUDAStream();
   const int pshift = page_shift_of((int)page);
-  const float sl2 = (float)(softmax_scale * (double)LOG2E);
+  const float sl2 = (float)(softmax_scale * (double)LOG2E * (double)E2M3_DEQ_SCALE);
   const float vsc_final = INV_SQRT128;
 
   auto run = [&](auto mw_tag, auto tw_tag, auto e_tag) {

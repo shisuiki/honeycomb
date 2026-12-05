@@ -1,28 +1,18 @@
-"""q27fuse.draftscreen - the MTP drafter's draft head on a rotated 1-bit screen (track "draftscreen").
+"""q27fuse.draftscreen - rotated 1-bit top-1 draft head screen for DFly2-KV Stage C.
 
-On by default whenever the plugin is on (Q27_FUSE) and the server runs 1Cat's MTP refined draft head; Q27_DS=0 keeps
-1Cat's refined head.
+Enabled by default whenever q27fuse runs DFly2-KV greedy drafting (Q27_DS=0 selects the exact target LM head).
 
-1Cat's draft head (qwen3_5_mtp_refined_head.MTPRefinedHead) streams a full-vocabulary NVFP4 copy of the target LM head
-(179 MB per rank per pass), takes each rank's top-32 and reranks them exactly against a resident FP16 copy of the head
-(636 MB per rank); the draft token is the best exact score over the four ranks. This module keeps the exact rerank and
-1Cat's cross-device top-1, and replaces the proposal pass with a rotated 1-bit sign screen (40 MB per rank):
-  codes     r_i = blockdiag_5(H_1024 D_b) w_i / 32 (w_i = the effective FP16 head row, D_b fixed random signs), sign bits
-            of r_i and the per-row factor f_i = ||r_i||^2 / ||r_i||_1; built at load from the head weights (~0.6 s per
-            rank), cached on disk under $Q27_DS_CACHE (default ~/.cache/q27fuse/draftscreen; an unwritable or
-            missing directory only means a rebuild at every start) keyed by the checkpoint file and the shard
-            (csrc/draft_screen.cu has the bit layout);
-  screen    s_i = f_i <sign(r_i), q'>, q' = the same rotation of the input row (in-kernel); tensor cores on +-1 FP16
+Replaces a full-vocabulary head scan with a rotated 1-bit sign screen (40 MB per rank) followed by exact top-32 rerank
+against the unified QPN8/FP8 target LM head copy (zero extra head weight allocation):
+  codes     r_i = blockdiag_5(H_1024 D_b) w_i / 32 (w_i = effective FP16 head row, D_b fixed random signs), sign bits
+            of r_i and per-row factor f_i = ||r_i||^2 / ||r_i||_1; built at load (~0.6 s per rank) and cached under
+            $Q27_DS_CACHE (default ~/.cache/q27fuse/draftscreen) keyed by checkpoint file and shard.
+  screen    s_i = f_i <sign(r_i), q'>, q' = same rotation of the input row (in-kernel); tensor cores on +-1 FP16
             operands (3+ rows per pass), or popcounts against 4-bit planes of q' (1-2 rows, Q27_DS_PCMAX); per-CTA
-            top-NC (Q27_DS_NC, default 8) per row;
-  merge     the KEEP (= 1Cat's 32) best screen candidates of the rank, reranked exactly (FP32 dot of the FP16 input with the
-            FP16 head row, rounded to FP16, lowest id among ties) -> (score, start + id) -> 1Cat's top-1 exchange.
-Rerank rows (Q27_DS_RERANK): "fp8" (default) = the checkpoint's FP8 E4M3 rows (318 MB per rank) x row scale, decoded to
-exactly fp16(code x scale) = 1Cat's dense rows (checked against 1Cat's own reconstruction when the cache is built);
-"dense" = 1Cat's FP16 reconstruction (636 MB) with 1Cat's Triton rerank kernels (bitwise 1Cat's scores).
-Rows: the screen serves 1..Q27_DS_MAXR (default 40 = 1Cat's limit) rows per pass; with MAXR >= 40 1Cat's refined head is
-not built at all (its 179 MB NVFP4 copy and 636 MB FP16 copy are never allocated), below that it is built and serves
-the rows the screen does not. Only drafts change; the target model's outputs do not depend on the draft head."""
+            top-NC (Q27_DS_NC, default 8) per row.
+  merge     KEEP (default 32) best screen candidates per rank, reranked exactly (FP32 dot against the unified QPN8
+            FP8 head rows, rounded to FP16, lowest id among ties) -> (score, start + id) -> cross-device top-1.
+Only draft proposals use the screen; target model verification remains exact."""
 import hashlib
 import json
 import logging
@@ -272,8 +262,7 @@ def register_op():
 
 
 class ScreenHead(torch.nn.Module):
-    """stands where 1Cat's MTPRefinedHead stands (Qwen3_5MTP._sm70_draft_head): get_top_tokens asks it for the local
-    (score, id) pair; rows it does not serve go to 1Cat's refined head (if built) or return None (full head path)"""
+    """Rotated 1-bit draft head screen for DFly2-KV Stage C greedy proposals."""
 
     @torch.inference_mode()
     def __init__(self, head, fallback, data):
@@ -328,43 +317,5 @@ class ScreenHead(torch.nn.Module):
 
 
 def enabled() -> bool:
-    """on unless Q27_DS=0 (the plugin itself is on: q27fuse.register calls apply() only then)"""
+    """Enabled unless Q27_DS=0."""
     return (os.environ.get("Q27_DS", "") or "1").strip() != "0"
-
-
-def apply():
-    """wrap 1Cat's refined-head construction (called by Qwen3_5MTP.prepare_sm70_draft_head before KV sizing)"""
-    if not enabled():
-        return
-    from vllm.model_executor.models import qwen3_5_mtp_refined_head as RH
-    if getattr(RH, "_q27_ds", False):
-        return
-    register_op()
-    orig = RH.prepare_mtp_refined_head
-
-    def prepare_mtp_refined_head(head, vllm_config):
-        from vllm.model_executor.models.qwen3_5_mtp_sm70_head import _mtp_head_shard_rows
-        w = getattr(head, "weight", None)
-        sc = vllm_config.speculative_config
-        from vllm import envs
-        from vllm.platforms import current_platform
-        # 1Cat's own conditions (prepare_mtp_refined_head) plus ours: a quantised (non-FP16) head of width 5120
-        ok = (isinstance(w, torch.Tensor) and w.is_cuda and getattr(head, "shard_indices", None) is not None
-              and current_platform.is_device_capability(70) and not envs.VLLM_BATCH_INVARIANT
-              and vllm_config.lora_config is None
-              and w.dtype != torch.float16 and vllm_config.model_config.dtype == torch.float16
-              and sc is not None and sc.method == "mtp" and sc.draft_sample_method != "probabilistic"
-              and getattr(head, "embedding_dim", 0) == HD and _mtp_head_shard_rows(head) is not None)
-        if not ok:
-            log.warning("q27fuse draftscreen: head not eligible; 1Cat's refined head unchanged")
-            return orig(head, vllm_config)
-        fallback = orig(head, vllm_config) if MAXR < 40 else None
-        data = prepare(head, vllm_config, RERANK)
-        h = ScreenHead(head, fallback, data)
-        log.warning("q27fuse draftscreen: draft head = 1-bit screen (%d CTAs, %d warps, NC %d, KEEP %d, popcount up "
-                    "to %d rows, rerank %s, rows 1..%d%s)", h.G, WARPS, NC, KEEP, PCMAX, data["rerank"], MAXR,
-                    "; 1Cat's refined head above" if fallback is not None else "; 1Cat's refined head not built")
-        return h
-
-    RH.prepare_mtp_refined_head = prepare_mtp_refined_head
-    RH._q27_ds = True

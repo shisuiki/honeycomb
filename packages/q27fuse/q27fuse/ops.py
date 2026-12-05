@@ -248,6 +248,13 @@ def _mlp_run(mlp, x: torch.Tensor, reduce: bool) -> torch.Tensor:
         return x.new_empty((0, dn.output_size_per_partition))
     ir = gu.output_size_per_partition // 2
     h = gu.q27_k
+    if not reduce and 1 <= m <= MLP_MAX and dn.tp_size == 4 and dn.output_size_per_partition == 5120:
+        from . import dp
+        if dp.DP_MLP and dp.ready() and getattr(mlp, "_q27_idx", 99) < 56:
+            mlp_ext().mlp_dp(x.contiguous(), gu.q27_w, dn.q27_w, gu.q27_epi, dn.q27_epi, ir, *dp.handles())
+            out = x.new_empty((m, dn.output_size_per_partition))
+            dp.mark_pending(out.data_ptr(), m)
+            return out
     ws = workspace(x.device, max(2 * ir * h, h * ir)) if m > MLP_MAX else x.new_empty(0)
     out = None
     if PF_PK and m > MLP_MAX:                                   # [prefill2] Job P / [prefill3]
@@ -327,6 +334,24 @@ def fp8_linear_fake(out, x, codes, scales, split_k, nacc, prefetch, native_polic
     return None
 
 
+def fp8_linear_dp_impl(out: torch.Tensor, x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, split_k: int,
+                       nacc: int, prefetch: bool, native_policy: list[str] | None = None) -> None:
+    """DirectPush FP8 linear for N=5120 row-parallel projections (o_proj / FP8 down_proj / out_proj)."""
+    m = x.shape[0]
+    if m == 0:
+        return
+    from . import dp
+    if dp.DP_FP8 and dp.ready() and dp.DP_FP8_MIN <= m <= 64 and out.shape[1] == 5120:
+        fp8_ext().fp8_linear_dp(x.contiguous(), codes.view(-1), scales.view(-1), *dp.handles())
+        dp.mark_pending(out.data_ptr(), m)
+        return
+    fp8_linear_impl(out, x, codes, scales, split_k, nacc, prefetch, native_policy)
+
+
+def fp8_linear_dp_fake(out, x, codes, scales, split_k, nacc, prefetch, native_policy=None) -> None:
+    return None
+
+
 # ------------------------------------------------------------------------------------------ decode attention (attn_dec.cu)
 _AT = None
 _AT_WS = {}
@@ -381,4 +406,7 @@ def register_op():
     from vllm._sm70.policy import register_policy_op
     register_policy_op("q27_fp8_linear", "(Tensor(a!) out, Tensor x, Tensor codes, Tensor scales, int split_k, "
                        "int nacc, bool prefetch, str[]? native_policy=None) -> ()", fp8_linear_impl, fp8_linear_fake)
+    register_policy_op("q27_fp8_linear_dp", "(Tensor(a!) out, Tensor x, Tensor codes, Tensor scales, int split_k, "
+                       "int nacc, bool prefetch, str[]? native_policy=None) -> ()",
+                       fp8_linear_dp_impl, fp8_linear_dp_fake)
     _REGISTERED = True

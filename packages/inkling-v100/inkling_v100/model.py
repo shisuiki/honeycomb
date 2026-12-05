@@ -464,6 +464,7 @@ class Inkling2LoopModel(Inkling2Model):
         num_blocks: int,
         inputs: torch.Tensor | None,
         bank: torch.Tensor | None,
+        precomputed_messages: torch.Tensor | None,
         next_query: torch.Tensor,
         next_norm: Inkling2RMSNorm | None,
         positions: torch.Tensor,
@@ -476,15 +477,18 @@ class Inkling2LoopModel(Inkling2Model):
         attn_inputs: Sequence[torch.Tensor]
         if bank is not None:
             assert isinstance(layer, Inkling2LoopDecoderLayer) and inputs is not None
-            messages = attn_res(
-                bank[:1],
-                bank[1],
-                None,
-                self.message_queries[i - self.loop_core.start],
-                None,
-                0.0,
-                True,
-            )
+            if precomputed_messages is not None:
+                messages = precomputed_messages
+            else:
+                messages = attn_res(
+                    bank[:1],
+                    bank[1],
+                    None,
+                    self.message_queries[i - self.loop_core.start],
+                    None,
+                    0.0,
+                    True,
+                )
             norm = layer.attn_norm
             dests, norm_weight = inputs, norm.weight
             if layer.is_local:
@@ -641,7 +645,7 @@ class Inkling2LoopModel(Inkling2Model):
 
         aux_hidden_states = []
         num_blocks = 0
-        inputs = bank = prelude_blocks = prelude_partial = prelude_dests = None
+        inputs = bank = all_messages = prelude_blocks = prelude_partial = prelude_dests = None
         for visit, (i, pass_idx) in enumerate(visits):
             looped = pass_idx > 0
             if i == core.start and not looped:
@@ -650,6 +654,18 @@ class Inkling2LoopModel(Inkling2Model):
             elif i == core.start:
                 assert prelude_blocks is not None and prelude_partial is not None
                 bank = stack[prelude_blocks + 1 : num_blocks + 1].clone()
+                if num_tokens <= 128:
+                    all_messages = attn_res(
+                        bank[:1],
+                        bank[1],
+                        None,
+                        self.message_queries.view(-1, hidden),
+                        None,
+                        0.0,
+                        True,
+                    ).view(len(core), len(LOOP_STREAMS), num_tokens, hidden)
+                else:
+                    all_messages = None
                 num_blocks = prelude_blocks
                 stack[num_blocks].copy_(prelude_partial)
                 if prelude_dests is None:
@@ -666,6 +682,11 @@ class Inkling2LoopModel(Inkling2Model):
                 next_i, next_pass = visits[visit + 1]
                 next_query = self.attn_res.attn_queries[next_i - 1]
                 next_norm = None if next_pass else self.layers[next_i].attn_norm
+            layer_msgs = (
+                all_messages[i - core.start]
+                if (looped and all_messages is not None)
+                else None
+            )
             num_blocks, inputs = self._run_layer(
                 i,
                 pass_idx,
@@ -673,6 +694,7 @@ class Inkling2LoopModel(Inkling2Model):
                 num_blocks,
                 inputs,
                 bank if looped else None,
+                layer_msgs,
                 next_query,
                 next_norm,
                 positions,
@@ -819,15 +841,26 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsEagle3):
         if "lm_head" in fp8_enabled_tiers() and not getattr(self.lm_head, "_fp8_ready", False):
             dev = self.lm_head.weight.device
             sf = get_fp8_safetensors()
-            assert sf is not None
             load_fp8_dense_ext()
-            r = get_tensor_model_parallel_rank()
-            tp = get_tensor_model_parallel_world_size()
-            w_full = sf.get_tensor("model.llm.unembed.weight")
-            s_full = sf.get_tensor("model.llm.unembed.weight_scale")
-            n_sh = w_full.shape[0] // tp
-            w_sh = w_full[r * n_sh : (r + 1) * n_sh].to(dev)
-            s_sh = s_full[r * n_sh : (r + 1) * n_sh].to(dev)
+            if sf is not None:
+                r = get_tensor_model_parallel_rank()
+                tp = get_tensor_model_parallel_world_size()
+                w_full = sf.get_tensor("model.llm.unembed.weight")
+                s_full = sf.get_tensor("model.llm.unembed.weight_scale")
+                n_sh = w_full.shape[0] // tp
+                w_sh = w_full[r * n_sh : (r + 1) * n_sh].to(dev)
+                s_sh = s_full[r * n_sh : (r + 1) * n_sh].to(dev)
+            else:
+                w = self.lm_head.weight.data
+                n_sh, k_sh = w.shape
+                w_sh = torch.empty((n_sh, k_sh), dtype=torch.float8_e4m3fn, device=dev)
+                s_sh = torch.empty((n_sh,), dtype=torch.float32, device=dev)
+                for s0 in range(0, n_sh, 4096):
+                    s1 = min(s0 + 4096, n_sh)
+                    wf = w[s0:s1].float()
+                    sc = (wf.abs().amax(dim=1) / 448.0).clamp_min(1e-12)
+                    w_sh[s0:s1] = (wf / sc[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                    s_sh[s0:s1] = sc
             codes, s16, s32, _, n_out = prepare_qpn8_weight(w_sh, s_sh, pad_align=128)
             self.lm_head._fp8_codes = codes
             self.lm_head._fp8_s16 = s16

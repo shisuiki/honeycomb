@@ -59,7 +59,8 @@ constexpr int RMAX = 8;                                 // replay capacity per r
 
 enum { M_CONV = 1, M_BA = 2, M_NORM = 4, M_REC = 8, M_FINAL = 16, M_TOK = 32 };
 constexpr int VERIFY = M_CONV | M_NORM | M_REC | M_TOK, VERIFY_BA = VERIFY | M_BA,
-              DECODE = M_CONV | M_BA | M_NORM | M_FINAL | M_TOK, VONLY = M_REC | M_TOK, COMMIT = 0;
+              DECODE = M_CONV | M_BA | M_NORM | M_FINAL | M_TOK, VONLY = M_REC | M_TOK,
+              VONLY_NORM = VONLY | M_NORM, COMMIT = 0;
 
 struct Args {
   const __half* qkv; long ldq;                     // [n][>= DIM]: raw projection (M_CONV) or convolved qkv
@@ -650,7 +651,7 @@ bool dispatch(int mode, int tm, int cfg, const Args& a, cudaStream_t st) {
 #define GDNV_BA(TM_) \
   if (tm == TM_) { if (cfg == 3) { launch<8, 8, TM_, VERIFY_BA>(a, st); return true; } \
                    if (cfg == 4) { launch<8, 16, TM_, VERIFY_BA>(a, st); return true; } return false; }
-      GDNV_BA(2) GDNV_BA(4) GDNV_BA(5) GDNV_BA(6)
+      GDNV_BA(2) GDNV_BA(4) GDNV_BA(5) GDNV_BA(6) GDNV_BA(8)
 #undef GDNV_BA
       return false;
     case 2:   // DECODE
@@ -661,10 +662,16 @@ bool dispatch(int mode, int tm, int cfg, const Args& a, cudaStream_t st) {
       return false;
     case 3:   // VONLY (1Cat's mixed-batch route)
       if (tm != 8) return false;
+      if (cfg == 2) { launch<8, 4, 8, VONLY>(a, st); return true; }
       launch<8, 16, 8, VONLY>(a, st);
       return true;
     case 4:   // COMMIT
       launch<8, 16, 1, COMMIT>(a, st);
+      return true;
+    case 5:   // VONLY_NORM (1Cat v1.6.0 fused gated-RMSNorm mixed-batch route)
+      if (tm != 8) return false;
+      if (cfg == 2) { launch<8, 4, 8, VONLY_NORM>(a, st); return true; }
+      launch<8, 16, 8, VONLY_NORM>(a, st);
       return true;
   }
   return false;
@@ -695,7 +702,7 @@ void gdnv(int64_t mode, int64_t tm, int64_t cfg, torch::Tensor qkv, torch::Tenso
   TORCH_CHECK(cnt.scalar_type() == at::kInt && cnt.numel() >= B * (HK + HV), "counter workspace");
   TORCH_CHECK(A_log.scalar_type() == at::kFloat && A_log.numel() == HV && dtb.scalar_type() == at::kHalf, "params");
   if (B <= 0) return;
-  const bool tok = mode != 4, conv = mode <= 2, norm = mode <= 2, ba = mode == 1 || mode == 2;
+  const bool tok = mode != 4, conv = mode <= 2, norm = mode <= 2 || mode == 5, ba = mode == 1 || mode == 2;
   Args p{};
   if (tok) {
     TORCH_CHECK(qkv.scalar_type() == at::kHalf && qkv.dim() == 2 && qkv.stride(1) == 1 && qkv.size(1) >= DIM &&

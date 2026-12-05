@@ -5,6 +5,7 @@
 #pragma once
 #include <cuda_fp16.h>
 #include <cstdint>
+#include "tp4_dp.cuh"
 
 namespace q27fp8 {
 constexpr int CH8 = 1024;                                          // bytes per (32-column tile, 32-k chunk)
@@ -79,11 +80,11 @@ struct KP8 {
 // Y2 [M][N - split] (the GDN in-projection's qkv | z; split must be a multiple of the CTA's columns).
 // smallrows GATED: the FP8 MLP gate_up (QPN8 codes of the merged [gate | up] weight, N = 2 I): CB = 2 column blocks =
 // gate tile t and up tile t + N / 64; epilogue silu(gate) * up (fp32) -> Y [M][N / 2] fp16.
-template <int RB, int CB, int WK, int NCOL, int NROW, int MODE, int PR = 0, int CG = 0, int GATED = 0>
+template <int RB, int CB, int WK, int NCOL, int NROW, int MODE, int PR = 0, int CG = 0, int GATED = 0, int DP = 0>
 __device__ __forceinline__ void fp8_tile(const uint8_t* __restrict__ W, const __half* __restrict__ X,
                                          const __half* __restrict__ S, __half* __restrict__ Y, int M, int N, int K,
                                          int zero, int bx, uint8_t* sm, __half* __restrict__ Y2 = nullptr,
-                                         int split = 0x7FFFFFFF) {
+                                         int split = 0x7FFFFFFF, q27dp::Tp4DpArgs dp = {{0, 0, 0, 0}, 0, 0}) {
   using P = KP8<RB, CB, WK, NCOL, NROW, MODE, PR>;
   static_assert(MODE == 4, "MODE 4: staged activations (direct A-fragment loads and L1-allocated weights lost)");
   static_assert(WK <= 14 && (RB * NROW) % (NCOL * NROW) == 0, "named barriers 1..WK, whole staging pieces");
@@ -169,7 +170,7 @@ __device__ __forceinline__ void fp8_tile(const uint8_t* __restrict__ W, const __
     if (i < n) step(wA, wB, i, dep);
   }
   bar_sync_n(15, NCW * 32);                                       // every ring read is done before red (aliased) is written
-  if (xr == 0x9E3779B9u && zero == 1) Y[0] = __float2half(0.f);  // never true; keeps the forced waits live
+  if (xr == 0x9E3779B9u && zero == 1 && Y != nullptr) Y[0] = __float2half(0.f);  // never true; keeps the forced waits live
   // reduce the WK slices of each warp tile through shared memory (PR: in parallel, same addition order)
   constexpr int SLAB = NCOL * P::TS;
   if constexpr (PR) {
@@ -226,6 +227,29 @@ __device__ __forceinline__ void fp8_tile(const uint8_t* __restrict__ W, const __
       const float u0 = rv(ridx(c, row, 32 + col)) * __low2float(su), u1 = rv(ridx(c, row, 33 + col)) * __high2float(su);
       *reinterpret_cast<__half2*>(Y + (size_t)row * NO + gcol) =
           __floats2half2_rn(g0 / (1.f + __expf(-g0)) * u0, g1 / (1.f + __expf(-g1)) * u1);
+    }
+    return;
+  }
+  if constexpr (DP) {
+    __shared__ int s_slot;
+    if (threadIdx.x == 0) s_slot = (int)(q27dp::dp_ld_epoch(dp.state) & 1ull);
+    __syncthreads();
+    const int sl = s_slot;
+    for (int idx = threadIdx.x; idx < NCOL * rows * (TC / 8); idx += NCW * 32) {
+      const int c = idx / (rows * (TC / 8)), rr = idx % (rows * (TC / 8));
+      const int row = rr / (TC / 8), col = (rr % (TC / 8)) * 8;
+      const int gcol = (bx * NCOL + c) * TC + col;
+      const uint4 sv = *reinterpret_cast<const uint4*>(S + gcol);
+      const __half2* sh = reinterpret_cast<const __half2*>(&sv);
+      uint4 ov;
+      __half2* oh = reinterpret_cast<__half2*>(&ov);
+#pragma unroll
+      for (int p = 0; p < 4; p++) {
+        const float v0 = rv(ridx(c, row, col + 2 * p)) * __low2float(sh[p]);
+        const float v1 = rv(ridx(c, row, col + 2 * p + 1)) * __high2float(sh[p]);
+        oh[p] = __floats2half2_rn(v0, v1);
+      }
+      q27dp::dp_push_u4(dp, sl, (size_t)row * N + gcol, ov);
     }
     return;
   }
