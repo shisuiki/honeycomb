@@ -232,16 +232,20 @@ def preallocate_workspaces(
 def _get_dequant_ws(device: torch.device, elems: int) -> torch.Tensor:
     ws = _DEQUANT_WS.get(device)
     if ws is None or ws.numel() < elems:
-        ws = torch.empty(elems, dtype=torch.float16, device=device)
-        _DEQUANT_WS[device] = ws
+        new_ws = torch.empty(elems, dtype=torch.float16, device=device)
+        if ws is None and not torch.cuda.is_current_stream_capturing():
+            _DEQUANT_WS[device] = new_ws
+        return new_ws
     return ws
 
 
 def _get_hc_partials_ws(device: torch.device, elems: int) -> torch.Tensor:
     ws = _HC_PARTIALS_WS.get(device)
     if ws is None or ws.numel() < elems:
-        ws = torch.empty(elems, dtype=torch.float32, device=device)
-        _HC_PARTIALS_WS[device] = ws
+        new_ws = torch.empty(elems, dtype=torch.float32, device=device)
+        if ws is None and not torch.cuda.is_current_stream_capturing():
+            _HC_PARTIALS_WS[device] = new_ws
+        return new_ws
     return ws
 
 

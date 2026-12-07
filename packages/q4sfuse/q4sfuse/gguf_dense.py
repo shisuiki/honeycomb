@@ -189,8 +189,10 @@ def _get_scratch_ws(device: torch.device, min_elems: int = _DEFAULT_SCRATCH_ELEM
     ws = _SCRATCH_WS.get(device)
     if ws is None or ws.numel() < min_elems:
         alloc = max(min_elems, _DEFAULT_SCRATCH_ELEMS)
-        ws = torch.empty(alloc, dtype=torch.float16, device=device)
-        _SCRATCH_WS[device] = ws
+        new_ws = torch.empty(alloc, dtype=torch.float16, device=device)
+        if ws is None and not torch.cuda.is_current_stream_capturing():
+            _SCRATCH_WS[device] = new_ws
+        return new_ws
     return ws
 
 

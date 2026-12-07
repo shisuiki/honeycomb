@@ -348,10 +348,10 @@ def _get_split_workspace(
     # Across all M = 1..64, max(M * num_splits) == 1024 (M=64 x S=16); D == 256.
     part_o = torch.empty((need_o,), dtype=torch.float32, device=device)
     part_ml = torch.empty((need_ml,), dtype=torch.float32, device=device)
-    ws = (part_o, part_ml)
-    if not torch.cuda.is_current_stream_capturing():
-        _SPLIT_WS[idx] = ws
-    return ws
+    new_ws = (part_o, part_ml)
+    if ws is None and not torch.cuda.is_current_stream_capturing():
+        _SPLIT_WS[idx] = new_ws
+    return new_ws
 
 
 def _get_refine_workspace(
@@ -372,10 +372,10 @@ def _get_refine_workspace(
         ref_meta = torch.empty((cap, int(max_k), 4), dtype=torch.int32, device=device)
         ref_p = torch.empty((cap, int(max_k), int(num_heads)), dtype=torch.float32, device=device)
         ref_cnt = torch.zeros((2 * cap,), dtype=torch.int32, device=device)
-    ws = (lse_buf, ref_meta, ref_p, ref_cnt)
-    if not torch.cuda.is_current_stream_capturing():
-        _REFINE_WS[key] = ws
-    return ws
+    new_ws = (lse_buf, ref_meta, ref_p, ref_cnt)
+    if ws is None and not torch.cuda.is_current_stream_capturing():
+        _REFINE_WS[key] = new_ws
+    return new_ws
 
 
 def _refine_dedup_enabled() -> bool:
@@ -403,10 +403,10 @@ def _get_refine_dedup_workspace(
         uniq_idx = torch.empty((_REFINE_DEDUP_MAX_UNIQUE,), dtype=torch.int32, device=device)
         uniq_cnt = torch.zeros((1,), dtype=torch.int32, device=device)
         gpu_cache = torch.empty((need_bytes,), dtype=torch.uint8, device=device)
-    ws = (ht_keys, ht_vals, uniq_idx, uniq_cnt, gpu_cache)
-    if not torch.cuda.is_current_stream_capturing():
-        _REFINE_DEDUP_WS[idx] = ws
-    return ws
+    new_ws = (ht_keys, ht_vals, uniq_idx, uniq_cnt, gpu_cache)
+    if ws is None and not torch.cuda.is_current_stream_capturing():
+        _REFINE_DEDUP_WS[idx] = new_ws
+    return new_ws
 
 
 def _get_dcp_h8_buffers(

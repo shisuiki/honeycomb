@@ -383,7 +383,9 @@ def _get_route_scratch(
                 f"q4s_ep4_route rank scratch ({entry['rank'].numel()}) < {min_slots} during "
                 "CUDA graph capture; increase Q4S_EP4_GGUF_PREALLOC_TOKENS."
             )
-        entry["rank"] = torch.empty((min_slots,), dtype=torch.int32, device=dev)
+        # Never overwrite/free the persistent graph-captured buffer; return a transient eager buffer.
+        rank = torch.empty((min_slots,), dtype=torch.int32, device=dev)
+        return entry["counts"], entry["base"], entry["meta"], rank
     return entry["counts"], entry["base"], entry["meta"], entry["rank"]
 
 
@@ -435,12 +437,15 @@ def _get_prefill_scratch(
                     f"({0 if buf is None else buf.numel()} < {need}) during CUDA graph capture; "
                     "increase Q4S_EP4_GGUF_PREALLOC_TOKENS."
                 )
-            buf = (
+            new_buf = (
                 torch.zeros((need,), dtype=dtype, device=dev)
                 if zero
                 else torch.empty((need,), dtype=dtype, device=dev)
             )
-            entry[key] = buf
+            # Only cache on first allocation; never overwrite/free a preallocated CUDA-graph buffer!
+            if buf is None:
+                entry[key] = new_buf
+            return new_buf
         return buf
 
     need_wb = (n13 * h) if mode == 5 else 1
