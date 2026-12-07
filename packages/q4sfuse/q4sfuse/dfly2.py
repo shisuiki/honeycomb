@@ -1317,6 +1317,79 @@ class Q4SDFly2Speculator(BaseSpeculator):
             attn_mod.host_kv_forward = _make_hook(orig_fwd, buf)
 
     @torch.no_grad()
+    def _materialize_lm_head_fp16(self, lm_head: nn.Module) -> tuple[torch.Tensor, int, int] | None:
+        """Return `(w_valid_fp16 [v_valid, H_DIM], v_valid, id_base)` from FP16 or GGUF Q8_0 lm_head."""
+        sh = getattr(lm_head, "shard_indices", None)
+        w = getattr(lm_head, "weight", None)
+        if (
+            w is not None
+            and isinstance(w, torch.Tensor)
+            and w.dim() == 2
+            and int(w.shape[1]) == H_DIM
+            and int(w.shape[0]) > 0
+        ):
+            if sh is not None:
+                id_base = int(sh.org_vocab_start_index)
+                v_valid = int(sh.org_vocab_end_index) - id_base
+            else:
+                v_valid = int(w.shape[0])
+                id_base = self.tp_rank * v_valid
+            return w[:v_valid].to(device=self.device, dtype=torch.float16).contiguous(), v_valid, id_base
+
+        # Split-plane Q8_0 lm_head prepared by q4sfuse.gguf_dense.
+        q_i8 = getattr(lm_head, "_q4s_q8_0_q", None)
+        d_f16 = getattr(lm_head, "_q4s_q8_0_d", None)
+        if (
+            isinstance(q_i8, torch.Tensor)
+            and isinstance(d_f16, torch.Tensor)
+            and q_i8.dim() == 2
+            and int(q_i8.shape[1]) == H_DIM
+        ):
+            if sh is not None:
+                id_base = int(sh.org_vocab_start_index)
+                v_valid = int(sh.org_vocab_end_index) - id_base
+            else:
+                v_valid = int(q_i8.shape[0])
+                id_base = self.tp_rank * v_valid
+            w_valid = torch.empty((v_valid, H_DIM), dtype=torch.float16, device=self.device)
+            chunk = 8192
+            for r0 in range(0, v_valid, chunk):
+                r1 = min(r0 + chunk, v_valid)
+                qc = q_i8[r0:r1].to(device=self.device, dtype=torch.float32).view(r1 - r0, H_DIM // 32, 32)
+                dc = d_f16[r0:r1].to(device=self.device, dtype=torch.float32).unsqueeze(-1)
+                w_valid[r0:r1].copy_((qc * dc).view(r1 - r0, H_DIM).half())
+            return w_valid, v_valid, id_base
+
+        # Raw GGUF lm_head fallback (when Q4S_GGUF_DENSE=0 or non-Q8_0 GGUF head).
+        qw = getattr(lm_head, "qweight", None)
+        qwt = getattr(lm_head, "qweight_type", None)
+        if isinstance(qw, torch.Tensor) and qw.dim() == 2 and qwt is not None:
+            weight_type = int(getattr(qwt, "weight_type", 0) or 0)
+            if weight_type > 0:
+                if sh is not None:
+                    id_base = int(sh.org_vocab_start_index)
+                    v_valid = int(sh.org_vocab_end_index) - id_base
+                else:
+                    v_valid = int(qw.shape[0])
+                    id_base = self.tp_rank * v_valid
+                from vllm.model_executor.layers.quantization.gguf import dequantize_gguf_rows
+
+                w_valid = torch.empty((v_valid, H_DIM), dtype=torch.float16, device=self.device)
+                chunk = 8192
+                for r0 in range(0, v_valid, chunk):
+                    r1 = min(r0 + chunk, v_valid)
+                    w_valid[r0:r1].copy_(
+                        dequantize_gguf_rows(
+                            qw[r0:r1].contiguous(),
+                            weight_type,
+                            H_DIM,
+                            dtype=torch.float16,
+                        )
+                    )
+                return w_valid, v_valid, id_base
+        return None
+
+    @torch.no_grad()
     def _init_draft_lm_head(self) -> None:
         """Build draft-only W4-g32 lm_head (~71.5 MB/GPU) + 1-bit H_256 screen (~16.4 MB/GPU)."""
         if not self._use_w4_head or self.target_lm is None:
@@ -1324,20 +1397,12 @@ class Q4SDFly2Speculator(BaseSpeculator):
         lm_head = getattr(self.target_lm, "lm_head", None)
         if lm_head is None:
             return
-        w = getattr(lm_head, "weight", None)
-        if w is None or not isinstance(w, torch.Tensor) or w.dim() != 2 or int(w.shape[1]) != H_DIM:
+        mat = self._materialize_lm_head_fp16(lm_head)
+        if mat is None:
             return
-
-        sh = getattr(lm_head, "shard_indices", None)
-        if sh is not None:
-            id_base = int(sh.org_vocab_start_index)
-            v_valid = int(sh.org_vocab_end_index) - id_base
-        else:
-            v_valid = int(w.shape[0])
-            id_base = self.tp_rank * v_valid
+        w_valid, v_valid, id_base = mat
 
         ext = draft_screen_ext()
-        w_valid = w[:v_valid].to(device=self.device, dtype=torch.float16).contiguous()
         packed, scales = ext.prepack_lm_head_w4(w_valid)
         self._lm_w4_packed = packed
         self._lm_w4_scales = scales
@@ -1351,6 +1416,11 @@ class Q4SDFly2Speculator(BaseSpeculator):
             self._screen_codes = scodes
             self._screen_rowf = rowf
             self._screen_rowpb = rowpb
+
+        # Free temporary FP16 materialization if lm_head is quantized (GGUF Q8_0).
+        if getattr(lm_head, "weight", None) is None:
+            del w_valid
+            torch.cuda.empty_cache()
 
         if self.tp_rank == 0:
             w4_mb = (packed.numel() * 4 + scales.numel() * 2) / 1e6
@@ -2046,12 +2116,12 @@ class Q4SDFly2Speculator(BaseSpeculator):
                     ext.stage_c_norm_e(e_prev, m.hc_embed_norm, e_norm_c, EPS)
 
     def _build_capture_buckets(self) -> list[int]:
-        base = [b for b in (1, 2, 4, 8) if b <= self.max_num_reqs]
-        if self.max_num_reqs > 8:
-            b = 16
+        base = [b for b in (1, 2, 4, 6, 8, 10, 12, 16) if b <= self.max_num_reqs]
+        if self.max_num_reqs > 16:
+            b = 24
             while b < self.max_num_reqs:
                 base.append(b)
-                b *= 2
+                b = b + 8 if b < 32 else b * 2
         if self.max_num_reqs not in base:
             base.append(self.max_num_reqs)
         return sorted(set(base))

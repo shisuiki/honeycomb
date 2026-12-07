@@ -65,10 +65,26 @@ def install() -> None:
         is_q4s = is_q4s_config(hf_cfg)
 
         from . import dfly2 as _dfly2_mod
+        from . import gguf_dense as _gguf_dense_mod
         from . import ple_bf16 as _ple_bf16_mod
 
         dfly2_active = _dfly2_mod.enabled()
-        bf16_ple_active = _ple_bf16_mod.is_active()
+        model_path_str = str(getattr(model_config, "model", "") or "").lower()
+        is_gguf = (
+            str(getattr(model_config, "quantization", "") or "").lower() == "gguf"
+            or model_path_str.endswith(".gguf")
+        )
+        # Under `torch.compile`, upstream GDN (`qwen_gdn_linear_attn.py:3191`) and QSA
+        # (`qsa.py:2584,2599`) elide `if not torch.compiler.is_compiling(): wait_hc_ag_peers_if_needed`
+        # for compiled prefill graphs whenever `in_proj_qkvz`/`qkv_proj` use `F.linear` (FP16 on
+        # NVFP4 & UD-Q8_K_XL) or fallback `GGUFLinearMethod`, racing against async NVLink HC AG
+        # pulls (+0.088 NLL corruption). Defaulting `FN_HC_ASYNC_PULL=0` uses the fused 1-kernel
+        # `hc_p2p_up_gate_mix_peers_pull` synchronously with zero race across all Q4S checkpoints.
+        if is_q4s:
+            os.environ.setdefault("FN_HC_ASYNC_PULL", "0")
+        ple_uva_active = _ple_bf16_mod.is_active(is_gguf=is_gguf)
+        ple_label = _ple_bf16_mod.active_label(is_gguf=is_gguf)
+        ple_gib = _ple_bf16_mod.ple_host_gib_budget(is_gguf=is_gguf)
 
         # When running Q4S without DFly2 and without explicit speculative CLI flags, opt out of
         # 1Cat-vLLM v1.6.0's automatic MTP4 head so default mode is clean No-Spec.
@@ -86,9 +102,9 @@ def install() -> None:
             or (explicit_flags & {"speculative_config", "spec_method", "spec_model", "spec_tokens"})
         )
 
-        # When upstream BF16 PLE shards are present (default ON), serve BOTH prefill and decode
-        # directly from the 4x TP ranks' UVA pinned-host BF16 table (9.54 GiB/rank, 0 GPU VRAM)
-        # without spawning a redundant FP8 disk-offload PleOffloadWorker.
+        # Serve BOTH prefill and decode directly from the 4x TP ranks' UVA pinned-host PLE table
+        # (5.07 GiB/rank for FP8-g32 / native GGUF Q8_0, or 9.54 GiB/rank for BF16; 0 B GPU VRAM)
+        # without spawning a redundant disk-offload PleOffloadWorker.
         explicit_ple_offload = any(
             k in os.environ
             for k in (
@@ -97,15 +113,15 @@ def install() -> None:
                 "VLLM_PLE_DISK_OFFLOAD",
             )
         )
-        bf16_ple_applied = False
-        if is_q4s and bf16_ple_active and not explicit_ple_offload:
+        ple_uva_applied = False
+        if is_q4s and ple_uva_active and not explicit_ple_offload:
             os.environ["VLLM_SM70_QWEN38_HYBRID_PLE"] = "0"
             os.environ["VLLM_PLE_CPU_OFFLOAD"] = "0"
             os.environ["VLLM_PLE_DISK_OFFLOAD"] = "0"
-            os.environ.setdefault("VLLM_QWEN4EXP_PLE_HOST_GIB", "9.6")
+            os.environ.setdefault("VLLM_QWEN4EXP_PLE_HOST_GIB", f"{ple_gib:.1f}")
             if kc is not None and "ple_disk_cascade" not in explicit_kc_keys:
                 kc.ple_disk_cascade = False
-            bf16_ple_applied = True
+            ple_uva_applied = True
 
         prev_disable_mtp = os.environ.get("VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS")
         injected_opt_out = False
@@ -121,8 +137,8 @@ def install() -> None:
         if not getattr(report, "enabled", False) or not is_q4s:
             return report
 
-        if bf16_ple_applied:
-            report.applied_defaults["q4s_bf16_ple"] = "pinned_host_9.6gib"
+        if ple_uva_applied:
+            report.applied_defaults["q4s_ple_uva"] = f"{ple_label}_pinned_host_{ple_gib:.1f}gib"
 
         # When Q4S_DFLY2_CKPT is set and user didn't pass --speculative-config, wire K=7 DFly2-KV
         # automatically (using method="mtp" transport which Q4SDFly2Speculator intercepts with 0 draft KV).
@@ -142,9 +158,11 @@ def install() -> None:
         from . import qsa_nvfp4 as _qsa_nvfp4_mod
 
         log.info(
-            "q4sfuse.profile: v1.6.0 Q4S profile active (ep4=True, nvfp4_kv=%s, bf16_ple=%s, dfly2=%s, spec=%s, preserving v1.6.0 HCX+QPN8)",
+            "q4sfuse.profile: v1.6.0 Q4S profile active (gguf=%s, ep4=True, nvfp4_kv=%s, ple_uva=%s(%s), dfly2=%s, spec=%s)",
+            is_gguf,
             _qsa_nvfp4_mod.enabled(),
-            bf16_ple_applied,
+            ple_uva_applied,
+            ple_label,
             dfly2_active,
             getattr(engine_args, "speculative_config", None),
         )

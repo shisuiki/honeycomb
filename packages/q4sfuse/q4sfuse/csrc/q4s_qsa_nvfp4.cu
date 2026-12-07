@@ -1756,6 +1756,116 @@ k_q4s_fp16v_sieve(
   }
 }
 
+// ---- Batch-wide GPU-HBM deduplication kernels for Host-UVA KV refinement ----
+// Pinned host RAM (`cudaHostAllocMapped`) bypasses Volta's L2 cache, so without
+// deduplication the 8 spec-verify tokens per request (and shared-prefix requests)
+// issue 8x..96x redundant PCIe Gen3 reads for identical physical KV slots.
+// Lock-free 2-pass open-addressing hash insert + coalesced uint4 PCIe prefetch
+// fetches every unique host slot ONCE into a ~3.6 MiB shared GPU HBM scratch.
+__global__ void __launch_bounds__(128)
+k_q4s_refine_dedup_insert(
+    int4* __restrict__ ref_meta,
+    const int* __restrict__ ref_cnt,
+    int* __restrict__ ht_keys,
+    int* __restrict__ ht_vals,
+    int* __restrict__ uniq_tok_idx,
+    int* __restrict__ uniq_cnt,
+    int block_size,
+    int max_k,
+    int ht_mask,
+    int max_unique) {
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int hi_cap = max(1, max_k >> 1);
+  const int lo_cap = max_k - hi_cap;
+  const int k_hi = min(ref_cnt[2 * m + 0], hi_cap);
+  const int k_lo = min(ref_cnt[2 * m + 1], lo_cap);
+  const int K = k_hi + k_lo;
+
+  for (int k_ord = tid; k_ord < K; k_ord += 128) {
+    const int idx = (k_ord < k_hi) ? k_ord : (hi_cap + (k_ord - k_hi));
+    const int64_t m_off = static_cast<int64_t>(m) * max_k + idx;
+    const int4 meta = ref_meta[m_off];
+    const int tok_idx = meta.x * block_size + meta.y;
+    int out_pos = -1;
+    if (tok_idx >= 0) {
+      const uint32_t h0 = (static_cast<uint32_t>(tok_idx) * 2654435761u) & static_cast<uint32_t>(ht_mask);
+      for (int step = 0; step < 64; step++) {
+        const int pos = static_cast<int>((h0 + static_cast<uint32_t>(step)) & static_cast<uint32_t>(ht_mask));
+        const int cur = ht_keys[pos];
+        if (cur == tok_idx) {
+          out_pos = pos;
+          break;
+        }
+        if (cur == -1) {
+          const int prev = atomicCAS(&ht_keys[pos], -1, tok_idx);
+          if (prev == -1) {
+            const int u = atomicAdd(uniq_cnt, 1);
+            if (u < max_unique) {
+              uniq_tok_idx[u] = tok_idx;
+              ht_vals[pos] = u;
+            } else {
+              ht_vals[pos] = -1;
+            }
+            out_pos = pos;
+            break;
+          }
+          if (prev == tok_idx) {
+            out_pos = pos;
+            break;
+          }
+        }
+      }
+    }
+    ref_meta[m_off].w = out_pos;
+  }
+}
+
+__global__ void __launch_bounds__(128)
+k_q4s_refine_prefetch_host(
+    const uint8_t* __restrict__ host_slab,
+    uint8_t* __restrict__ gpu_cache,
+    const int* __restrict__ uniq_tok_idx,
+    const int* __restrict__ uniq_cnt,
+    int slot_bytes_rt,
+    int max_unique) {
+  const int U = min(uniq_cnt[0], max_unique);
+  if (U <= 0) return;
+  const int gw = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+  const int total_warps = static_cast<int>(gridDim.x) * 4;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int n_u4 = slot_bytes_rt >> 4;
+
+  for (int u = gw; u < U; u += total_warps) {
+    const int tok_idx = __ldg(uniq_tok_idx + u);
+    const uint4* src4 = reinterpret_cast<const uint4*>(
+        host_slab + static_cast<int64_t>(tok_idx) * slot_bytes_rt);
+    uint4* dst4 = reinterpret_cast<uint4*>(
+        gpu_cache + static_cast<int64_t>(u) * slot_bytes_rt);
+    for (int i = lane; i < n_u4; i += 32) {
+      dst4[i] = ldg16(src4 + i);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(128)
+k_q4s_refine_dedup_reset(
+    int* __restrict__ ht_keys,
+    int* __restrict__ uniq_cnt,
+    int ht_size) {
+  const int idx = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+  const int n4 = ht_size >> 2;
+  const int stride = static_cast<int>(gridDim.x) * 128;
+  int4* k4 = reinterpret_cast<int4*>(ht_keys);
+  const int4 neg1 = make_int4(-1, -1, -1, -1);
+  for (int i = idx; i < n4; i += stride) {
+    k4[i] = neg1;
+  }
+  if (idx == 0) {
+    uniq_cnt[0] = 0;
+  }
+}
+
 template <int HQ, bool REFINE_K, bool HAS_MAP, int K_PREC, int V_PREC>
 __global__ void __launch_bounds__(HQ * 32)
 k_q4s_fp16v_gather_apply(
@@ -1774,6 +1884,8 @@ k_q4s_fp16v_gather_apply(
     const int4* __restrict__ ref_meta,
     const float* __restrict__ ref_p,
     int* __restrict__ ref_cnt,
+    const uint8_t* __restrict__ dedup_gpu_cache,
+    const int* __restrict__ dedup_ht_vals,
     void* __restrict__ out_ptr,
     int64_t out_s0,
     int64_t out_s1,
@@ -1849,8 +1961,9 @@ k_q4s_fp16v_gather_apply(
   for (int k0 = 0; k0 < K; k0 += BATCH) {
     const int nb = min(BATCH, K - k0);
 
-    // 1. Issue ALL concurrent coalesced Host-UVA PCIe reads upfront!
-    int4 meta_t[TPW];
+    // 1. Issue ALL concurrent coalesced Host-UVA / GPU-dedup reads upfront!
+    int2 meta_xy[TPW];
+    int meta_z[HAS_MAP ? TPW : 1];
     int idx_t[TPW];
     bool val_t[TPW];
     HostPlaneRaw rv_t[TPW];
@@ -1860,25 +1973,45 @@ k_q4s_fp16v_gather_apply(
       const int bi = warp * TPW + t;
       val_t[t] = (bi < nb);
       idx_t[t] = val_t[t] ? map_slot(k0 + bi) : 0;
-      meta_t[t] = val_t[t] ? ref_meta[static_cast<int64_t>(m) * max_k + idx_t[t]] : make_int4(0, 0, 0, 0);
       if (val_t[t]) {
-        const int64_t tok_idx = static_cast<int64_t>(meta_t[t].x) * block_size + meta_t[t].y;
-        const uint8_t* tptr = host_slab + tok_idx * slot_bytes_rt;
+        const int4 mt = ref_meta[static_cast<int64_t>(m) * max_k + idx_t[t]];
+        meta_xy[t] = make_int2(mt.x, mt.y);
+        if constexpr (HAS_MAP) {
+          meta_z[t] = mt.z;
+        }
+        const uint8_t* tptr;
+        if (dedup_gpu_cache != nullptr) {
+          const int u_id = (mt.w >= 0) ? __ldg(dedup_ht_vals + mt.w) : -1;
+          if (u_id >= 0) {
+            tptr = dedup_gpu_cache + static_cast<int64_t>(u_id) * slot_bytes_rt;
+          } else {
+            const int64_t tok_idx = static_cast<int64_t>(mt.x) * block_size + mt.y;
+            tptr = host_slab + tok_idx * slot_bytes_rt;
+          }
+        } else {
+          const int64_t tok_idx = static_cast<int64_t>(mt.x) * block_size + mt.y;
+          tptr = host_slab + tok_idx * slot_bytes_rt;
+        }
         if constexpr (REFINE_K) {
           rk_t[t] = issue_host_plane<K_PREC>(tptr, lane);
         }
         rv_t[t] = issue_host_plane<V_PREC>(tptr + k_bytes_rt, lane);
+      } else {
+        meta_xy[t] = make_int2(0, 0);
+        if constexpr (HAS_MAP) {
+          meta_z[t] = 0;
+        }
       }
     }
 
-    // 2. Overlap GPU NVFP4 V loads + dequant + ref_p staging while PCIe reads resolve!
+    // 2. Overlap GPU NVFP4 V loads + dequant + ref_p staging while reads resolve!
 #pragma unroll
     for (int t = 0; t < TPW; t++) {
       if (!val_t[t]) continue;
       const int bi = warp * TPW + t;
-      const int phys_blk = meta_t[t].x;
-      const int off = meta_t[t].y;
-      const int gblk = meta_t[t].z;
+      const int phys_blk = meta_xy[t].x;
+      const int off = meta_xy[t].y;
+      const int gblk = HAS_MAP ? meta_z[t] : 0;
 
       const uint8_t* v_tok;
       float v_gsc;
@@ -2073,15 +2206,18 @@ k_q4s_fp16v_gather_apply(
 }
 
 // ---- Host split-KV planner (static shape only -> 100% CUDA-graph deterministic) ----
-// Saturates all 80 V100 SMs across M = 1..64 (matching v1.6.0's high-split occupancy) while
-// bounding M * num_splits <= 1024 (4.0 MiB shared workspace for H=4).
+// Saturates all 80 V100 SMs across M = 1..256 (eliminating the M > 64 S=1 cliff!) while
+// bounding M * num_splits <= 1024 (4.0 MiB shared workspace for H=4, 0 extra VRAM).
 inline int choose_num_splits(int M, int W, bool dense_short_context) {
   int S = 1;
-  if (M <= 1)       S = 64;
-  else if (M <= 2)  S = 40;
-  else if (M <= 16) S = 32;
-  else if (M <= 64) S = 16;
-  else              S = 1;
+  if (M <= 1)        S = 64;
+  else if (M <= 2)   S = 40;
+  else if (M <= 16)  S = 32;
+  else if (M <= 64)  S = 16;
+  else if (M <= 96)  S = 10;  // 96 x 10 = 960 CTAs = 12.0 exact waves on 80 V100 SMs!
+  else if (M <= 128) S = 8;   // 128 x 8 = 1024 CTAs
+  else if (M <= 256) S = 4;   // 256 x 4 = 1024 CTAs
+  else               S = 1;
   if (!dense_short_context) {
     const int max_s = std::max(1, (W + 31) / 32);
     if (S > max_s) S = max_s;
@@ -2901,7 +3037,12 @@ void q4s_nvfp4_host_refine(
     c10::optional<torch::Tensor> host_nvfp4 = c10::nullopt,
     c10::optional<torch::Tensor> host_gscale = c10::nullopt,
     int64_t host_k_prec = -1,
-    int64_t host_v_prec = -1) {
+    int64_t host_v_prec = -1,
+    c10::optional<torch::Tensor> dedup_ht_keys = c10::nullopt,
+    c10::optional<torch::Tensor> dedup_ht_vals = c10::nullopt,
+    c10::optional<torch::Tensor> dedup_uniq_idx = c10::nullopt,
+    c10::optional<torch::Tensor> dedup_uniq_cnt = c10::nullopt,
+    c10::optional<torch::Tensor> dedup_gpu_cache = c10::nullopt) {
   TORCH_CHECK(q_fp16.is_cuda() && q_fp16.dtype() == torch::kHalf && q_fp16.dim() == 3 &&
                   q_fp16.size(2) == HD && q_fp16.stride(2) == 1,
               "q4s_nvfp4_host_refine: q_fp16 must be CUDA [M, H_q, 256] fp16");
@@ -3030,6 +3171,55 @@ void q4s_nvfp4_host_refine(
   }
 #undef LAUNCH_SIEVE
 
+  const bool use_dedup =
+      (M >= 2) && ((slot_bytes_rt & 15) == 0) &&
+      dedup_ht_keys.has_value() && dedup_ht_keys->defined() && dedup_ht_keys->is_cuda() &&
+      dedup_ht_vals.has_value() && dedup_ht_vals->defined() && dedup_ht_vals->is_cuda() &&
+      dedup_uniq_idx.has_value() && dedup_uniq_idx->defined() && dedup_uniq_idx->is_cuda() &&
+      dedup_uniq_cnt.has_value() && dedup_uniq_cnt->defined() && dedup_uniq_cnt->is_cuda() &&
+      dedup_gpu_cache.has_value() && dedup_gpu_cache->defined() && dedup_gpu_cache->is_cuda();
+
+  int* d_ht_keys = nullptr;
+  int* d_ht_vals = nullptr;
+  int* d_uniq_idx = nullptr;
+  int* d_uniq_cnt = nullptr;
+  uint8_t* d_gpu_cache = nullptr;
+  int ht_size = 0;
+  int max_unique = 0;
+  if (use_dedup) {
+    ht_size = static_cast<int>(dedup_ht_keys->numel());
+    max_unique = static_cast<int>(std::min<int64_t>(
+        dedup_uniq_idx->numel(), dedup_gpu_cache->numel() / slot_bytes_rt));
+    TORCH_CHECK(ht_size >= 256 && (ht_size & (ht_size - 1)) == 0 &&
+                    dedup_ht_vals->numel() >= ht_size && max_unique > 0,
+                "q4s_nvfp4_host_refine: invalid dedup workspace sizes");
+    d_ht_keys = dedup_ht_keys->data_ptr<int>();
+    d_ht_vals = dedup_ht_vals->data_ptr<int>();
+    d_uniq_idx = dedup_uniq_idx->data_ptr<int>();
+    d_uniq_cnt = dedup_uniq_cnt->data_ptr<int>();
+    d_gpu_cache = dedup_gpu_cache->data_ptr<uint8_t>();
+
+    k_q4s_refine_dedup_insert<<<static_cast<unsigned>(M), 128, 0, st>>>(
+        reinterpret_cast<int4*>(ref_meta.data_ptr<int>()),
+        ref_cnt.data_ptr<int>(),
+        d_ht_keys,
+        d_ht_vals,
+        d_uniq_idx,
+        d_uniq_cnt,
+        block_size,
+        max_k,
+        ht_size - 1,
+        max_unique);
+
+    k_q4s_refine_prefetch_host<<<256u, 128u, 0, st>>>(
+        host_kv16.data_ptr<uint8_t>(),
+        d_gpu_cache,
+        d_uniq_idx,
+        d_uniq_cnt,
+        slot_bytes_rt,
+        max_unique);
+  }
+
 #define LAUNCH_GA(HQ_T, REFK_T, HMAP_T, KP_T, VP_T)                                           \
   k_q4s_fp16v_gather_apply<HQ_T, REFK_T, HMAP_T, KP_T, VP_T>                                  \
       <<<static_cast<unsigned>(M), HQ_T * 32, 0, st>>>(                                       \
@@ -3040,6 +3230,7 @@ void q4s_nvfp4_host_refine(
           h_nvfp4_ptr, h_gscale_ptr,                                                          \
           reinterpret_cast<const int4*>(ref_meta.data_ptr<int>()),                            \
           ref_p.data_ptr<float>(), ref_cnt.data_ptr<int>(),                                   \
+          d_gpu_cache, d_ht_vals,                                                             \
           out.data_ptr(), out.stride(0), out.stride(1), out_is_fp32,                          \
           gate_ptr, gate_s0, gate_s1,                                                         \
           lse_fp32.data_ptr<float>(), lse_fp32.stride(0), update_lse, lse_base2,              \
@@ -3073,6 +3264,10 @@ void q4s_nvfp4_host_refine(
 #undef DISPATCH_GA_PREC
 #undef DISPATCH_GA_HM
 #undef LAUNCH_GA
+
+  if (use_dedup) {
+    k_q4s_refine_dedup_reset<<<64u, 128u, 0, st>>>(d_ht_keys, d_uniq_cnt, ht_size);
+  }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_nvfp4_host_refine: kernel launch failed");
 }
 
@@ -3238,5 +3433,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       pybind11::arg("host_nvfp4") = c10::nullopt,
       pybind11::arg("host_gscale") = c10::nullopt,
       pybind11::arg("host_k_prec") = -1,
-      pybind11::arg("host_v_prec") = -1);
+      pybind11::arg("host_v_prec") = -1,
+      pybind11::arg("dedup_ht_keys") = c10::nullopt,
+      pybind11::arg("dedup_ht_vals") = c10::nullopt,
+      pybind11::arg("dedup_uniq_idx") = c10::nullopt,
+      pybind11::arg("dedup_uniq_cnt") = c10::nullopt,
+      pybind11::arg("dedup_gpu_cache") = c10::nullopt);
 }

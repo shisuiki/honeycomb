@@ -83,6 +83,9 @@ _SPLIT_WS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 # Shared selective Host-UVA FP16 V/KV refinement workspace per (device, num_heads, max_k):
 # (lse_buf [cap, H], ref_meta [cap, max_k, 4], ref_p [cap, max_k, H], ref_cnt [2*cap]) (~0.5 MiB/GPU).
 _REFINE_WS: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_REFINE_DEDUP_WS: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_REFINE_DEDUP_HT_SIZE = 32768
+_REFINE_DEDUP_MAX_UNIQUE = 6144
 # Per-device static DCP=2 FP32 partial buffers (H_q=8) when vLLM's shared buffer is FP16 or H=12.
 _DCP_H8_BUFS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -372,6 +375,37 @@ def _get_refine_workspace(
     ws = (lse_buf, ref_meta, ref_p, ref_cnt)
     if not torch.cuda.is_current_stream_capturing():
         _REFINE_WS[key] = ws
+    return ws
+
+
+def _refine_dedup_enabled() -> bool:
+    return (os.environ.get("Q4S_REFINE_DEDUP", "1") or "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _get_refine_dedup_workspace(
+    device: torch.device,
+    slot_bytes: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return shared per-device GPU-HBM deduplication scratch (~3.6 MiB for INT8/INT8, 0 per-layer VRAM)."""
+    idx = device.index if device.index is not None else 0
+    need_bytes = _REFINE_DEDUP_MAX_UNIQUE * max(16, int(slot_bytes))
+    ws = _REFINE_DEDUP_WS.get(idx)
+    if ws is not None and int(ws[4].numel()) >= need_bytes:
+        return ws
+    with torch.cuda.device(device):
+        ht_keys = torch.full((_REFINE_DEDUP_HT_SIZE,), -1, dtype=torch.int32, device=device)
+        ht_vals = torch.empty((_REFINE_DEDUP_HT_SIZE,), dtype=torch.int32, device=device)
+        uniq_idx = torch.empty((_REFINE_DEDUP_MAX_UNIQUE,), dtype=torch.int32, device=device)
+        uniq_cnt = torch.zeros((1,), dtype=torch.int32, device=device)
+        gpu_cache = torch.empty((need_bytes,), dtype=torch.uint8, device=device)
+    ws = (ht_keys, ht_vals, uniq_idx, uniq_cnt, gpu_cache)
+    if not torch.cuda.is_current_stream_capturing():
+        _REFINE_DEDUP_WS[idx] = ws
     return ws
 
 
@@ -702,7 +736,10 @@ class Q4SNvFp4LayerState:
             self.host_nvfp4,
             self.host_gscale,
         )
-        # Stage B: O(1) sieve over <=2,051 QSA tokens + coalesced Host-UVA INT8/FP16 V (or K+V) residual + gate!
+        # Stage B: O(1) sieve over <=2,051 QSA tokens + deduplicated Host-UVA INT8/FP16 V (or K+V) residual + gate!
+        dedup_args: tuple[Any, ...] = (None, None, None, None, None)
+        if m_rows >= 2 and _refine_dedup_enabled() and (self.host_slot_bytes & 15) == 0:
+            dedup_args = _get_refine_dedup_workspace(q_in.device, self.host_slot_bytes)
         nvfp4_ext().q4s_nvfp4_host_refine(
             q_in,
             idx_c,
@@ -732,6 +769,7 @@ class Q4SNvFp4LayerState:
             self.host_gscale,
             self.host_k_prec,
             self.host_v_prec,
+            *dedup_args,
         )
         if lse is not None and not self.host_refine_k and not lse_base2:
             lse[:m_rows].mul_(math.log(2.0))
@@ -1331,7 +1369,6 @@ def _install_indexer_chunk64_fix() -> bool:
             or q.shape[1:] != (4, 128)
             or q.dtype != torch.float16
             or cache.dtype != torch.float16
-            or torch.cuda.is_current_stream_capturing()
         ):
             return False
         for start in range(0, m, max_rows):
@@ -1461,12 +1498,15 @@ def install() -> None:
         self._q4s_nvfp4 = state
         Q4S_NVFP4_REGISTRY[state.layer_id] = state
 
-        # Pre-allocate shared split-KV scratch, Host-UVA refine workspace & DCP=2 H=8 partial buffers outside capture.
+        # Pre-allocate shared split-KV scratch, Host-UVA refine workspace & DCP=2 H=8 partial buffers
+        # outside capture (cap >= 256 covers FULL decode CUDA graphs up to M=256 / B=16 K=7).
         h_eff = 8 if getattr(self, "qsa_dcp_sharded", False) else state.num_heads
         _get_split_workspace(kv_cache.device, h_eff)
-        max_cap = max(64, int(getattr(self, "host_kv_decode_rows", 64)))
+        max_cap = max(256, int(getattr(self, "host_kv_decode_rows", 64)))
         if state.host_kv16 is not None and state.host_kv16_planes > 0:
             _get_refine_workspace(kv_cache.device, max_cap, h_eff, state.host_refine_max_k)
+            if _refine_dedup_enabled() and state.host_slot_bytes > 0 and (state.host_slot_bytes & 15) == 0:
+                _get_refine_dedup_workspace(kv_cache.device, state.host_slot_bytes)
         if getattr(self, "qsa_dcp_sharded", False):
             _get_dcp_h8_buffers(kv_cache.device, max_cap)
 

@@ -57,9 +57,23 @@ def register() -> None:
         return
     _REGISTERED = True
 
-    from . import dfly2, ep4_moe, ple_bf16, profile, qsa_nvfp4
+    from . import (
+        dfly2,
+        ep4_moe,
+        ep4_moe_gguf,
+        gguf_adapter,
+        gguf_dense,
+        hc_ll_chunk64,
+        ple_bf16,
+        profile,
+        qsa_nvfp4,
+    )
 
+    gguf_adapter.install()
+    hc_ll_chunk64.install()
     ep4_moe.install()
+    ep4_moe_gguf.install()
+    gguf_dense.install()
     qsa_nvfp4.install()
     ple_bf16.install()
     dfly2.install()
@@ -73,8 +87,15 @@ def register() -> None:
         fp8_dense.install()
 
     log.info(
-        "q4sfuse: registered Qwen4-35B-A3B v1.6.0 stack (EP4 NVFP4 MoE + HCX LL AllReduce, "
-        "QSA NVFP4 KV=%s + indexer chunk64, BF16 PLE=%s, Zero-KV DFly2-KV, and No-Spec/DFly2 profile)",
+        "q4sfuse: registered Qwen4-35B-A3B v1.6.0 stack (EP4 NVFP4=%s / EP4 GGUF=%s MoE + "
+        "Q8_0 GGUF dense=%s, QSA NVFP4 KV=%s, HC-LL-chunk64=%s, PLE UVA=%s[nvfp4=%s,gguf=%s], Zero-KV DFly2-KV=%s)",
+        ep4_moe.is_ep4_enabled(),
+        ep4_moe_gguf.is_ep4_gguf_enabled(),
+        gguf_dense.gguf_dense_enabled(),
         qsa_nvfp4.enabled(),
-        ple_bf16.is_active(),
+        hc_ll_chunk64.hc_ll_chunk64_enabled(),
+        ple_bf16.ple_prec_setting(),
+        ple_bf16.active_label(is_gguf=False),
+        ple_bf16.active_label(is_gguf=True),
+        dfly2.enabled(),
     )

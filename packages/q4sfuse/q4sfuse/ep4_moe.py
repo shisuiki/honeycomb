@@ -1012,9 +1012,25 @@ def _q4s_ep4_moe_block_fused_impl(
         )
 
     routed_partial = experts(x_c, block.gate.weight)
-    if block.shared_expert is not None:
-        return routed_partial + block.shared_expert(x_c)
-    return routed_partial
+    combined = (
+        routed_partial + block.shared_expert(x_c)
+        if block.shared_expert is not None
+        else routed_partial
+    )
+    from vllm.distributed import tensor_model_parallel_all_reduce
+    from vllm.models.qwen4_exp.nvidia.sm70_hcx import (
+        HCX_BATCH_M,
+        can_defer_ll_allreduce,
+        hc_prefill_sequence_parallel_active,
+    )
+
+    if (
+        0 < m <= HCX_BATCH_M
+        or hc_prefill_sequence_parallel_active()
+        or can_defer_ll_allreduce(m)
+    ):
+        return combined
+    return tensor_model_parallel_all_reduce(combined)
 
 
 def _q4s_ep4_moe_block_fused_fake(
@@ -1879,11 +1895,9 @@ def install() -> None:
             from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 
             if use_sm70_decode_graph_semantics():
-                if self.shared_expert is not None:
-                    if _extract_fused_shared_weights(self) is not None:
-                        return torch.ops.vllm.q4s_ep4_moe_block_fused(x, self._ep4_block_key), None
+                if self.shared_expert is not None and _extract_fused_shared_weights(self) is None:
                     return torch.ops.vllm.q4s_ep4_moe_block_pair(x, self._ep4_block_key)
-                return self.experts(x, self.gate.weight), None
+                return torch.ops.vllm.q4s_ep4_moe_block_fused(x, self._ep4_block_key), None
         except Exception:
             pass
         # Prefill / general lane: Dynamo-opaque op handles wait_hc_ag_peers, EP4 + shared, and
