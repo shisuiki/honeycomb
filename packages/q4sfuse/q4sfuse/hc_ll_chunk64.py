@@ -13,16 +13,34 @@ Zero edits to 1Cat-vLLM site-packages.
    directly into pre-allocated contiguous outputs (zero `torch.cat`, 16B-aligned,
    100% CUDA-graph safe) keeps all 80 layers on the native NVLink LL fused kernels.
 
-2. **Multi-Agent `PartialPrefixCache` Fix (`Q4S_PARTIAL_PREFIX_FIX=1`, opt-out `0`)**:
-   - Disables `coalesce_gen_tail` skipping of the prompt-end boundary in
-     `KVCacheManager.partial_prefix_stops` so short tool-calling turns (`gen < 64`
-     tokens, where `enable_decode_ckpt` cannot promote `(valid_len // 64) * 64`)
-     still cache the full turn prompt instead of falling back to the system prompt
-     or last 2048-token block boundary.
-   - Raises `PartialPrefixCache.max_blocks` from 25% to 40% of GPU blocks (when
-     unpartitioned and `num_gpu_blocks >= 256`) so 12+ concurrent agents at
-     10K-20K context do not LRU-evict each other's partial snapshots while
-     `PartialPrefixCache` continues yielding automatically on pool pressure.
+2. **Multi-Agent `PartialPrefixCache` Fixes**:
+   - **Async CoW Eviction Race Fix (`Q4S_PARTIAL_PREFIX_COW_FIX=1`, opt-out `0`)**:
+     Fixes a latent data-corruption race in stock `1Cat-vLLM v1.6.0`
+     `PartialPrefixCache`: when the partial cache is saturated with `hit_count >= 1`
+     entries, `evict_one()` unconditionally evicts the first `hit_count == 0` entry —
+     including an entry just materialized in the **same scheduler step** (or within
+     the 2-step async scheduling window) whose GPU copy `(src, target)` is still
+     queued in `_block_copies` or in flight on the GPU. `_remove()` then frees
+     `target` immediately via `block_pool.free_blocks()`, which calls
+     `free_block_queue.prepend_n([target])` (since `target.block_hash is None`),
+     handing `target` right back to waiting requests' `_redirect_partial_hit()` /
+     `allocate_slots()` in the very same step! The resulting concurrent writes
+     `(src_5268, target)` and `(src_3520, target)` in `copy_block_ids` race and
+     clobber Mamba/QSA state, causing immediate token-soup gibberish.
+     Fix: stamp `_q4s_created_step` on insert, protect `< 3`-step in-flight entries
+     (and `< 16`-step freshly-minted cold entries) in `evict_one()`, defer releasing
+     evicted in-flight owned blocks via `KVCacheManager._defer_release()`, and guard
+     `take_block_copies_with_groups()` against duplicate `(dst, gid)` writes.
+   - **Short-Turn Retention & 40% Cap (`Q4S_PARTIAL_PREFIX_FIX=1`, opt-out `0`)**:
+     - Disables `coalesce_gen_tail` skipping of the prompt-end boundary in
+       `KVCacheManager.partial_prefix_stops` so short tool-calling turns (`gen < 64`
+       tokens, where `enable_decode_ckpt` cannot promote `(valid_len // 64) * 64`)
+       still cache the full turn prompt instead of falling back to the system prompt
+       or last 2048-token block boundary.
+     - Raises `PartialPrefixCache.max_blocks` from 25% to 40% of GPU blocks (when
+       unpartitioned and `num_gpu_blocks >= 256`) so 12+ concurrent agents at
+       10K-20K context do not LRU-evict each other's partial snapshots while
+       `PartialPrefixCache` continues yielding automatically on pool pressure.
 """
 
 from __future__ import annotations
@@ -43,6 +61,8 @@ except Exception:
 _INSTALLED = False
 _CHUNK_ROWS = 64
 _DEFAULT_MAX_M = 256
+_PARTIAL_INFLIGHT_STEPS = 3
+_PARTIAL_COLD_GRACE_STEPS = 16
 
 
 def hc_ll_chunk64_enabled() -> bool:
@@ -61,6 +81,15 @@ def hc_ll_chunk64_max_m() -> int:
     except ValueError:
         return _DEFAULT_MAX_M
     return max(_CHUNK_ROWS, min(val, 512))
+
+
+def partial_prefix_cow_fix_enabled() -> bool:
+    return (os.environ.get("Q4S_PARTIAL_PREFIX_COW_FIX", "1") or "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def partial_prefix_fix_enabled() -> bool:
@@ -267,25 +296,150 @@ def _install_hc_ll_chunk64() -> bool:
 
 
 def _install_partial_prefix_fix() -> bool:
-    if not partial_prefix_fix_enabled():
+    cow_fix = partial_prefix_cow_fix_enabled()
+    tuning_fix = partial_prefix_fix_enabled()
+    if not cow_fix and not tuning_fix:
         return False
     try:
         from vllm.v1.core import kv_cache_manager as _kcm_mod
+        from vllm.v1.core import partial_prefix_cache as _ppc_mod
     except Exception as exc:
-        log.debug("q4sfuse.hc_ll_chunk64: kv_cache_manager unavailable (%s)", exc)
+        log.debug("q4sfuse.hc_ll_chunk64: kv_cache_manager/partial_prefix_cache unavailable (%s)", exc)
         return False
 
     KCM = getattr(_kcm_mod, "KVCacheManager", None)
+    PPC = getattr(_ppc_mod, "PartialPrefixCache", None)
     if KCM is None or getattr(KCM, "_q4s_partial_prefix_patched", False):
         return False
 
+    if cow_fix and PPC is not None and not getattr(PPC, "_q4s_cow_fix_patched", False):
+        orig_insert = PPC.insert
+        orig_evict_one = PPC.evict_one
+        orig_clear = PPC.clear
+
+        def _safe_insert(self: Any, entry: Any) -> None:
+            kcm = getattr(self, "_q4s_kcm", None)
+            if kcm is not None:
+                entry._q4s_created_step = int(getattr(kcm, "_step", 0))
+            orig_insert(self, entry)
+
+        def _safe_remove(self: Any, key: Any) -> None:
+            entry = self.entries.pop(key)
+            siblings = self.by_parent.get(key[0])
+            if siblings is not None:
+                siblings.discard(key)
+                if not siblings:
+                    del self.by_parent[key[0]]
+            self.num_blocks -= entry.owned_blocks
+            for blk in entry.pinned_blocks:
+                rem = self.pinned_ref_counts.get(blk.block_id, 1) - 1
+                if rem <= 0:
+                    self.pinned_ref_counts.pop(blk.block_id, None)
+                    self.num_blocks -= 1
+                else:
+                    self.pinned_ref_counts[blk.block_id] = rem
+
+            owned = [b for blocks in entry.blocks for b in blocks]
+            pinned = list(entry.pinned_blocks)
+            kcm = getattr(self, "_q4s_kcm", None)
+            is_clearing = bool(getattr(self, "_q4s_clearing", False))
+            if kcm is not None and not is_clearing and owned:
+                cur_step = int(getattr(kcm, "_step", 0))
+                created_step = getattr(entry, "_q4s_created_step", None)
+                copy_origins = getattr(kcm, "_copy_origin_this_step", None)
+                in_origin_map = bool(
+                    copy_origins and any(b.block_id in copy_origins for b in owned)
+                )
+                if (
+                    created_step is None
+                    or cur_step < int(created_step) + _PARTIAL_INFLIGHT_STEPS
+                    or in_origin_map
+                ):
+                    # Keep ref_cnt >= 1 for 3 scheduler steps so async GPU block
+                    # copies targeting `owned` finish before `prepend_n` can hand
+                    # these unhashed blocks to another request!
+                    kcm._defer_release(owned)
+                    if pinned:
+                        self.block_pool.free_blocks(pinned)
+                    return
+            self.block_pool.free_blocks(owned + pinned)
+
+        def _safe_has_cold_evictable(self: Any, protected: Any = None) -> bool:
+            kcm = getattr(self, "_q4s_kcm", None)
+            if kcm is None:
+                return any(
+                    e is not protected and e.hit_count == 0
+                    for e in self.entries.values()
+                )
+            cur_step = int(getattr(kcm, "_step", 0))
+            for e in self.entries.values():
+                if e is protected or e.hit_count != 0:
+                    continue
+                created = getattr(e, "_q4s_created_step", None)
+                if created is not None and (cur_step - int(created)) >= _PARTIAL_COLD_GRACE_STEPS:
+                    return True
+            return False
+
+        def _safe_evict_one(self: Any, protected: Any = None) -> bool:
+            if not self.entries:
+                return False
+            kcm = getattr(self, "_q4s_kcm", None)
+            if kcm is None or getattr(self, "_q4s_clearing", False):
+                return orig_evict_one(self, protected=protected)
+            cur_step = int(getattr(kcm, "_step", 0))
+
+            # Tier 1: mature unhit LRU entries (past grace window, safe to free immediately).
+            for key, entry in self.entries.items():
+                if entry is protected or entry.hit_count != 0:
+                    continue
+                created = getattr(entry, "_q4s_created_step", None)
+                if created is not None and (cur_step - int(created)) >= _PARTIAL_COLD_GRACE_STEPS:
+                    self._remove(key)
+                    return True
+
+            # Tier 2: mature hit LRU entries (past 3-step async copy window, safe to free immediately).
+            for key, entry in self.entries.items():
+                if entry is protected:
+                    continue
+                created = getattr(entry, "_q4s_created_step", None)
+                if created is not None and (cur_step - int(created)) >= _PARTIAL_INFLIGHT_STEPS:
+                    self._remove(key)
+                    return True
+
+            # Tier 3: last-resort in-flight entry (if every cached entry is < 3 steps old);
+            # `_safe_remove` defers releasing its owned blocks via `_defer_release`.
+            for key, entry in self.entries.items():
+                if entry is not protected:
+                    self._remove(key)
+                    return True
+            return False
+
+        def _safe_clear(self: Any) -> None:
+            self._q4s_clearing = True
+            try:
+                orig_clear(self)
+            finally:
+                self._q4s_clearing = False
+
+        PPC.insert = _safe_insert  # type: ignore[method-assign]
+        PPC._remove = _safe_remove  # type: ignore[method-assign]
+        PPC.has_cold_evictable = _safe_has_cold_evictable  # type: ignore[method-assign]
+        PPC.evict_one = _safe_evict_one  # type: ignore[method-assign]
+        PPC.clear = _safe_clear  # type: ignore[method-assign]
+        PPC._q4s_cow_fix_patched = True
+
     orig_init_partial = KCM._init_partial_prefix_cache
-    orig_stops = KCM.partial_prefix_stops
+    orig_take_copies = KCM.take_block_copies_with_groups
 
     def _wrapped_init_partial(self: Any, hash_block_size: int) -> None:
         orig_init_partial(self, hash_block_size)
         cache = getattr(self, "partial_cache", None)
         if cache is None:
+            return
+        if cow_fix:
+            cache._q4s_kcm = self
+            cache._q4s_clearing = False
+        if not tuning_fix:
             return
         pool = getattr(self, "block_pool", None)
         if pool is None:
@@ -303,6 +457,34 @@ def _install_partial_prefix_fix() -> bool:
                     new_cap,
                     num_gpu_blocks,
                 )
+
+    def _safe_take_block_copies_with_groups(
+        self: Any,
+    ) -> tuple[list[tuple[int, int]], list[int]]:
+        copies, groups = orig_take_copies(self)
+        if len(copies) <= 1:
+            return copies, groups
+        # Belt-and-suspenders invariant guard: never emit two parallel GPU block
+        # copies writing to the exact same `(dst_block_id, group_id)` in one step.
+        has_groups = len(groups) == len(copies)
+        last_idx: dict[tuple[int, int], int] = {}
+        dup = False
+        for i, (_, dst) in enumerate(copies):
+            key = (dst, groups[i] if has_groups else -1)
+            if key in last_idx:
+                dup = True
+            last_idx[key] = i
+        if not dup:
+            return copies, groups
+        log.warning(
+            "q4sfuse.hc_ll_chunk64: deduplicated colliding kv_block_copies targeting same dst (%d -> %d)",
+            len(copies),
+            len(last_idx),
+        )
+        keep_indices = sorted(last_idx.values())
+        dedup_copies = [copies[i] for i in keep_indices]
+        dedup_groups = [groups[i] for i in keep_indices] if has_groups else groups
+        return dedup_copies, dedup_groups
 
     def _wrapped_partial_prefix_stops(self: Any, request: Any, start: int, end: int) -> tuple[int, ...]:
         if self.partial_cache is None or not request.prefix_cache_boundaries:
@@ -322,10 +504,17 @@ def _install_partial_prefix_fix() -> bool:
         )
 
     KCM._init_partial_prefix_cache = _wrapped_init_partial  # type: ignore[method-assign]
-    KCM.partial_prefix_stops = _wrapped_partial_prefix_stops  # type: ignore[method-assign]
+    if cow_fix:
+        KCM.take_block_copies_with_groups = _safe_take_block_copies_with_groups  # type: ignore[method-assign]
+    if tuning_fix:
+        KCM.partial_prefix_stops = _wrapped_partial_prefix_stops  # type: ignore[method-assign]
     KCM._q4s_partial_prefix_patched = True
     log.info(
-        "q4sfuse.hc_ll_chunk64: enabled PartialPrefixCache short-turn boundary retention + 40%% cap"
+        "q4sfuse.hc_ll_chunk64: enabled PartialPrefixCache fixes (cow_deferred_release=%s[inflight=%d,grace=%d], short_turn_40pct=%s)",
+        cow_fix,
+        _PARTIAL_INFLIGHT_STEPS,
+        _PARTIAL_COLD_GRACE_STEPS,
+        tuning_fix,
     )
     return True
 
