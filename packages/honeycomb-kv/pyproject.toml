@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "honeycomb-kv"
+version = "0.1.0"
+description = "3-tier hybrid KV cache offloading (VRAM -> Host DRAM -> Fixed-Size O_DIRECT Flash Ring) with atomic Host-UVA refinement slab preservation for Honeycomb models on 1Cat-vLLM."
+requires-python = ">=3.10"
+
+[project.urls]
+Repository = "https://github.com/shisuiki/honeycomb"
+
+[project.entry-points."vllm.general_plugins"]
+honeycomb_kv = "honeycomb_kv:register"
+
+[tool.setuptools]
+packages = ["honeycomb_kv"]

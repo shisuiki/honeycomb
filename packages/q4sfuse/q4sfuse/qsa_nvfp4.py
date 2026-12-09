@@ -1050,7 +1050,7 @@ def _carve_vllm_device_nvfp4_views(
         blk_stride_bytes = max(blk_stride_bytes, min_blk_bytes)
     if not (
         kv_cache.stride(4) == 1
-        and kv_cache.stride(3) == hs_u8
+        and (kv_cache.shape[3] == 1 or kv_cache.stride(3) == hs_u8)
         and kv_cache.stride(2) == hs_u8
         and kv_cache.stride(1) == block_size * hs_u8
     ):
