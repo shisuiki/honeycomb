@@ -715,6 +715,7 @@ def run_nvfp4_experts_prefill_cuda(
     combine: bool = True,
     mode: int | None = None,
     use_direct_dequant: bool = False,
+    shared_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Exact native Volta sm_70 HMMA.884 Q4S EP=4 NVFP4 MoE for `M = 1..4096`."""
     ext = load_ep4_prefill_ext()
@@ -750,6 +751,11 @@ def run_nvfp4_experts_prefill_cuda(
             ids.contiguous(), perm, gids, goff, counts, base, rank_buf, num_local
         )
 
+    sh_c = (
+        (shared_out if shared_out.is_contiguous() else shared_out.contiguous())
+        if (combine and shared_out is not None)
+        else None
+    )
     ext.q4s_ep4_prefill_moe_forward(
         x.contiguous(),
         _as_u8(w13_qpn),
@@ -773,6 +779,7 @@ def run_nvfp4_experts_prefill_cuda(
         bool(combine),
         exec_mode,
         bool(use_direct_dequant),
+        sh_c,
     )
     return out
 
@@ -794,8 +801,9 @@ def _run_q4s_ep4_chunk(
     expert_lo: int,
     expert_hi: int,
     is_padding: torch.Tensor | None,
+    shared_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if is_ep4_moe_fused_eligible(x, gate_weight, w13_qpn, w2_qpn, expert_lo, expert_hi):
+    if shared_out is None and is_ep4_moe_fused_eligible(x, gate_weight, w13_qpn, w2_qpn, expert_lo, expert_hi):
         return ep4_nvfp4_moe_fused_cuda(
             x,
             gate_weight,
@@ -833,6 +841,7 @@ def _run_q4s_ep4_chunk(
         route_weights,
         precomputed_route=(perm, gids, goff),
         combine=True,
+        shared_out=shared_out,
     )
 
 
@@ -1016,12 +1025,39 @@ def _q4s_ep4_moe_block_fused_impl(
             sh_gt_w=sh_gt_w,
         )
 
-    routed_partial = experts(x_c, block.gate.weight)
-    combined = (
-        routed_partial + block.shared_expert(x_c)
-        if block.shared_expert is not None
-        else routed_partial
-    )
+    # Fuse `+ shared_out` straight inside k_combine_from_sorted for M >= 9 (eliminates 40 add launches + HBM passes!).
+    if block.shared_expert is not None and m > MAX_FUSED_TOKENS and m <= _chunk_cap() and x_c.dtype == torch.float16:
+        sh_out = block.shared_expert(x_c)
+        is_pad: torch.Tensor | None = None
+        try:
+            import vllm.envs as envs
+            from vllm.forward_context import get_forward_context, is_forward_context_available
+
+            if getattr(envs, "VLLM_MOE_SKIP_PADDING", False) and is_forward_context_available():
+                is_pad = getattr(get_forward_context(), "is_padding", None)
+        except Exception:
+            pass
+        combined = _run_q4s_ep4_chunk(
+            x_c,
+            block.gate.weight,
+            experts.w13_weight,
+            experts.w13_weight_scale,
+            experts.w13_weight_scale_2,
+            experts.w2_weight,
+            experts.w2_weight_scale,
+            experts.w2_weight_scale_2,
+            experts.expert_lo,
+            experts.expert_hi,
+            is_pad,
+            shared_out=sh_out,
+        )
+    else:
+        routed_partial = experts(x_c, block.gate.weight)
+        combined = (
+            routed_partial + block.shared_expert(x_c)
+            if block.shared_expert is not None
+            else routed_partial
+        )
     from vllm.distributed import tensor_model_parallel_all_reduce
     from vllm.models.qwen4_exp.nvidia.sm70_hcx import (
         HCX_BATCH_M,
@@ -1276,10 +1312,38 @@ def _q4s_ep4_moe_block_prefill_impl(
         wait_hc_ag_peers_if_needed(x)
     except Exception:
         pass
-    routed_partial = block.experts(x, block.gate.weight)
-    shared_partial = block.shared_expert(x) if block.shared_expert is not None else None
-    rows = int(routed_partial.shape[0])
-    combined = routed_partial if shared_partial is None else (routed_partial + shared_partial)
+    x_c = x if x.is_contiguous() else x.contiguous()
+    rows = int(x_c.shape[0])
+    experts = block.experts
+    if block.shared_expert is not None and rows > MAX_FUSED_TOKENS and rows <= _chunk_cap() and x_c.dtype == torch.float16:
+        shared_partial = block.shared_expert(x_c)
+        is_pad_pf: torch.Tensor | None = None
+        try:
+            import vllm.envs as envs
+            from vllm.forward_context import get_forward_context, is_forward_context_available
+
+            if getattr(envs, "VLLM_MOE_SKIP_PADDING", False) and is_forward_context_available():
+                is_pad_pf = getattr(get_forward_context(), "is_padding", None)
+        except Exception:
+            pass
+        combined = _run_q4s_ep4_chunk(
+            x_c,
+            block.gate.weight,
+            experts.w13_weight,
+            experts.w13_weight_scale,
+            experts.w13_weight_scale_2,
+            experts.w2_weight,
+            experts.w2_weight_scale,
+            experts.w2_weight_scale_2,
+            experts.expert_lo,
+            experts.expert_hi,
+            is_pad_pf,
+            shared_out=shared_partial,
+        )
+    else:
+        routed_partial = experts(x_c, block.gate.weight)
+        shared_partial = block.shared_expert(x_c) if block.shared_expert is not None else None
+        combined = routed_partial if shared_partial is None else (routed_partial + shared_partial)
     if (
         0 < rows <= HCX_BATCH_M
         or hc_prefill_sequence_parallel_active()
@@ -1886,25 +1950,31 @@ def install() -> None:
         return final_hidden_states.view(orig_shape)
 
     def _wrapped_forward_partials(
-        self: Any, hidden_states: torch.Tensor
+        self: Any,
+        hidden_states: torch.Tensor,
+        *,
+        hc_sequence_parallel: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not getattr(self, "_q4s_ep4_active", False):
             assert orig_forward_partials is not None
+            if hc_sequence_parallel:
+                return orig_forward_partials(self, hidden_states, hc_sequence_parallel=True)
             return orig_forward_partials(self, hidden_states)
         x = hidden_states.view(-1, hidden_states.shape[-1])
         # Decode compile lane (M <= 64, enable_sm70_ll_partial_hc active): run EP4 routed +
         # shared_expert inside a single Dynamo-opaque custom op and return both local partials
         # so HyperConnection's comm.allreduce_combine_norm(first, second, ...) sums both across
         # all 4 GPUs + combines HC4 + RMSNorm in 1 NVLink LL kernel!
-        try:
-            from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+        if not hc_sequence_parallel:
+            try:
+                from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 
-            if use_sm70_decode_graph_semantics():
-                if self.shared_expert is not None and _extract_fused_shared_weights(self) is None:
-                    return torch.ops.vllm.q4s_ep4_moe_block_pair(x, self._ep4_block_key)
-                return torch.ops.vllm.q4s_ep4_moe_block_fused(x, self._ep4_block_key), None
-        except Exception:
-            pass
+                if use_sm70_decode_graph_semantics():
+                    if self.shared_expert is not None and _extract_fused_shared_weights(self) is None:
+                        return torch.ops.vllm.q4s_ep4_moe_block_pair(x, self._ep4_block_key)
+                    return torch.ops.vllm.q4s_ep4_moe_block_fused(x, self._ep4_block_key), None
+            except Exception:
+                pass
         # Prefill / general lane: Dynamo-opaque op handles wait_hc_ag_peers, EP4 + shared, and
         # conditional reduction when outside HCX/LL/SP deferral bounds.
         return torch.ops.vllm.q4s_ep4_moe_block_prefill(x, self._ep4_block_key), None

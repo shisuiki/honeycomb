@@ -55,6 +55,9 @@ _PREC_NAMES = {
 
 _EXT = None
 _WS: dict[tuple, tuple] = {}
+_DEDUP_WS: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_DEDUP_HT_SIZE = 32768
+_DEDUP_MAX_UNIQUE = 6144
 _OFFSETS: dict[tuple, torch.Tensor] = {}
 _SEEN: set = set()
 _ACTIVE_OWNERS: list = []
@@ -191,6 +194,32 @@ def fp16v_max_k_cfg() -> int:
     return max(16, int(raw))
 
 
+def refine_dedup_enabled() -> bool:
+    return (os.environ.get("Q27_TS_REFINE_DEDUP", "1") or "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def _ensure_dedup_workspace(
+    dev: torch.device, slot_bytes: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    need_bytes = _DEDUP_MAX_UNIQUE * max(16, int(slot_bytes))
+    ws = _DEDUP_WS.get(idx)
+    if ws is not None and int(ws[4].numel()) >= need_bytes:
+        return ws
+    with torch.cuda.device(dev):
+        ht_keys = torch.full((_DEDUP_HT_SIZE,), -1, dtype=torch.int32, device=dev)
+        ht_vals = torch.empty((_DEDUP_HT_SIZE,), dtype=torch.int32, device=dev)
+        uniq_idx = torch.empty((_DEDUP_MAX_UNIQUE,), dtype=torch.int32, device=dev)
+        uniq_cnt = torch.zeros((1,), dtype=torch.int32, device=dev)
+        gpu_cache = torch.empty((need_bytes,), dtype=torch.uint8, device=dev)
+    new_ws = (ht_keys, ht_vals, uniq_idx, uniq_cnt, gpu_cache)
+    if ws is None and not torch.cuda.is_current_stream_capturing():
+        _DEDUP_WS[idx] = new_ws
+    return new_ws
+
+
 def layer_seeds(tag: str, tp_rank: int) -> tuple[int, int, int]:
     hk = hashlib.sha256(f"q27.tsqjl2.K.{tag}.r{tp_rank}".encode()).digest()
     hq = hashlib.sha256(f"q27.tsqjl2.QJL.{tag}.r{tp_rank}".encode()).digest()
@@ -288,6 +317,11 @@ def _ensure_workspace(dev: torch.device, hkv: int = 1):
             ref_meta = torch.empty((MAX_ROUTE_A_TOK * hkv, mk, 4), dtype=torch.int32, device=dev)
             ref_p = torch.empty((MAX_ROUTE_A_TOK * hkv, mk, 6), dtype=torch.float32, device=dev)
             ref_cnt = torch.zeros((MAX_ROUTE_A_TOK * hkv * 2,), dtype=torch.int32, device=dev)
+            if refine_dedup_enabled():
+                kp, vp = host_prec_cfg()
+                sb = host_plane_bytes(kp) + host_plane_bytes(vp)
+                if sb > 0 and (sb & 15) == 0:
+                    _ensure_dedup_workspace(dev, sb)
         else:
             lse_buf = ref_meta = ref_p = ref_cnt = None
         for Q in range(1, 9):
@@ -783,6 +817,10 @@ def _make_ts_impl_forward(owner_mod):
                     seed_k, seed_qjl, seed_v, None, lse_slice,
                     hk_prec, hv_prec,
                 )
+                dedup_args = (None, None, None, None, None)
+                sb_rt = host_plane_bytes(hk_prec) + host_plane_bytes(hv_prec)
+                if N >= 2 and refine_dedup_enabled() and sb_rt > 0 and (sb_rt & 15) == 0:
+                    dedup_args = _ensure_dedup_workspace(dev, sb_rt)
                 ext.ts_qjl2_host_refine(
                     q_full, gk, hs_slab, p_sl[:B_bt], attn_metadata.block_table[:B_bt],
                     per_row_lens, lse_slice, output,
@@ -790,6 +828,7 @@ def _make_ts_impl_forward(owner_mod):
                     page_sz, scale, k_scale, v_scale, Q, fp16v_eps,
                     seed_k, seed_v, qkv,
                     hk_prec, hv_prec, refine_k,
+                    *dedup_args,
                 )
             else:
                 ext.attn_ts_qjl2_mq(
@@ -948,6 +987,10 @@ def _make_ts_impl_forward(owner_mod):
                             seed_k, seed_qjl, seed_v, None, lse_slice,
                             hk_prec, hv_prec,
                         )
+                        dedup_args_g = (None, None, None, None, None)
+                        sb_rt_g = host_plane_bytes(hk_prec) + host_plane_bytes(hv_prec)
+                        if N_g >= 2 and refine_dedup_enabled() and sb_rt_g > 0 and (sb_rt_g & 15) == 0:
+                            dedup_args_g = _ensure_dedup_workspace(dev, sb_rt_g)
                         ext.ts_qjl2_host_refine(
                             q_g, gk, hs_slab, p_sl[:B_g], bt_g,
                             per_row_lens_g, lse_slice, out_g,
@@ -955,6 +998,7 @@ def _make_ts_impl_forward(owner_mod):
                             page_sz, scale, k_scale, v_scale, Q_g, fp16v_eps,
                             seed_k, seed_v, qkv_g,
                             hk_prec, hv_prec, refine_k,
+                            *dedup_args_g,
                         )
                     else:
                         ext.attn_ts_qjl2_mq(

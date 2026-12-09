@@ -131,50 +131,44 @@ def _get_scratch(
         entry = {}
         _SCRATCH[idx] = entry
 
+    def _get(key: str, need: int, dtype: torch.dtype, zero: bool = False) -> torch.Tensor:
+        buf = entry.get(key)
+        if buf is None or buf.numel() < need:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"nvfp4_prefill_cuda scratch {key!r} too small ({0 if buf is None else buf.numel()} < {need}) "
+                    "during CUDA graph capture; call preallocate_nvfp4_prefill_scratch first."
+                )
+            new_buf = (
+                torch.zeros((need,), dtype=dtype, device=device)
+                if zero
+                else torch.empty((need,), dtype=dtype, device=device)
+            )
+            # Only cache on first allocation; never overwrite/free a preallocated CUDA-graph buffer.
+            if buf is None:
+                entry[key] = new_buf
+            return new_buf
+        return buf
+
     need_wb = (n13 * h) if mode == 5 else 1
-    wb0 = entry.get("w_buf0")
-    if wb0 is None or wb0.numel() < need_wb:
-        wb0 = torch.empty((need_wb,), dtype=torch.float16, device=device)
-        entry["w_buf0"] = wb0
+    wb0 = _get("w_buf0", need_wb, torch.float16)
 
     need_tiles = max((num_slots // 8 + 2 * e_local + 2) * 4, 2048)
-    tile_desc = entry.get("tile_desc")
-    if tile_desc is None or tile_desc.numel() < need_tiles:
-        tile_desc = torch.empty((need_tiles,), dtype=torch.int32, device=device)
-        entry["tile_desc"] = tile_desc
-
-    tile_count = entry.get("tile_count")
-    if tile_count is None or tile_count.numel() < 4:
-        tile_count = torch.empty((4,), dtype=torch.int32, device=device)
-        entry["tile_count"] = tile_count
+    tile_desc = _get("tile_desc", need_tiles, torch.int32)
+    tile_count = _get("tile_count", 4, torch.int32)
 
     need_inter = (num_slots * inter) if mode != 5 else 1
-    inter_buf = entry.get("inter_buf")
-    if inter_buf is None or inter_buf.numel() < need_inter:
-        inter_buf = torch.empty((need_inter,), dtype=torch.float16, device=device)
-        entry["inter_buf"] = inter_buf
+    inter_buf = _get("inter_buf", need_inter, torch.float16)
 
     need_y2 = (num_slots * h) if (mode != 5 and combine) else 1
-    y2_buf = entry.get("y2_buf")
-    if y2_buf is None or y2_buf.numel() < need_y2:
-        y2_buf = torch.empty((need_y2,), dtype=torch.float16, device=device)
-        entry["y2_buf"] = y2_buf
+    y2_buf = _get("y2_buf", need_y2, torch.float16)
 
     need_inv = num_slots if (mode != 5 and combine) else 1
-    inv_perm = entry.get("inv_perm")
-    if inv_perm is None or inv_perm.numel() < need_inv:
-        inv_perm = torch.empty((need_inv,), dtype=torch.int32, device=device)
-        entry["inv_perm"] = inv_perm
+    inv_perm = _get("inv_perm", need_inv, torch.int32)
 
     need_e = max(e_local, 64)
-    counts = entry.get("counts")
-    if counts is None or counts.numel() < need_e:
-        counts = torch.zeros((need_e,), dtype=torch.int32, device=device)
-        base = torch.empty((need_e,), dtype=torch.int32, device=device)
-        entry["counts"] = counts
-        entry["base"] = base
-    else:
-        base = entry["base"]
+    counts = _get("counts", need_e, torch.int32, zero=True)
+    base = _get("base", need_e, torch.int32)
 
     return wb0, tile_desc, tile_count, inter_buf, y2_buf, inv_perm, counts, base
 

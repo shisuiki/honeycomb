@@ -95,7 +95,9 @@ def preallocate_workspace(
     alloc_slots = max(slots, _DEFAULT_SLOTS)
     o_part = torch.empty((alloc_slots * 128,), dtype=torch.float32, device=dev)
     ml_part = torch.empty((alloc_slots * 2,), dtype=torch.float32, device=dev)
-    _WORKSPACES[key] = (o_part, ml_part)
+    # Never overwrite/free a previously cached CUDA-graph workspace; return transient buffer if eager exceeds cap.
+    if cur is None:
+        _WORKSPACES[key] = (o_part, ml_part)
     return o_part, ml_part
 
 

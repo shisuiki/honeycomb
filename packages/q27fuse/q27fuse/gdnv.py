@@ -191,9 +191,9 @@ def spec_replay_args(self):
 
 
 def verify_update(layer, A_log, dt_bias, requests, mixed_qkv, a, b, state, out, num_actual_tokens, direct_out,
-                  query_start, state_indices, slot_selectors, replay=None, fused_norm=None):
+                  query_start, state_indices, slot_selectors, replay=None, fused_norm=None, fused_conv=None):
     """layer.verification_update (1Cat's verify_bound contract) on our records: VONLY (convolved qkv in, raw scaled
-    core out, replay commit, records, checkpoint; applies optional v1.5.5+ fused_norm in-place)"""
+    core out, replay commit, records, checkpoint; applies optional v1.5.5+ fused_norm and v1.6.1+ fused_conv)"""
     tokens = mixed_qkv.shape[0]
     if replay is None:
         raise RuntimeError("q27fuse gdnv: verification without replay records is not supported")
@@ -202,9 +202,28 @@ def verify_update(layer, A_log, dt_bias, requests, mixed_qkv, a, b, state, out, 
             and mixed_qkv.stride(1) == 1 and state.dtype == torch.float32 and a.stride(1) == 1 and b.stride(1) == 1
             and a.stride(0) == b.stride(0)):
         return None
+    idx = state_indices[:, 0] if state_indices.dim() == 2 else state_indices
+    if fused_conv is not None:
+        # 1Cat v1.6.1 skips conv_gate_zero when attempting triple-fused conv+verify+norm.
+        # Convolve mixed_qkv (and update conv_state) before running our VONLY/VONLY_NORM verifier.
+        from vllm.model_executor.layers.mamba.gdn.sm70_preprocess import conv_gate_zero
+        conv_state, conv_weights, conv_slot_sel = fused_conv
+        mixed_qkv, _, _ = conv_gate_zero(
+            mixed_qkv,
+            conv_state,
+            conv_weights,
+            idx[:int(requests)],
+            conv_slot_sel,
+            query_start[:int(requests) + 1],
+            A_log,
+            a,
+            b,
+            dt_bias,
+            out,
+            compute_gating=False,
+        )
     verify_out = (out[:num_actual_tokens].unsqueeze(0) if direct_out
                   else mixed_qkv.new_empty((1, tokens, HV, D)))
-    idx = state_indices[:, 0] if state_indices.dim() == 2 else state_indices
     from vllm.model_executor.layers.mamba.gdn.spec_replay import get_spec_replay_state
     ccs = commit_ckpt(get_spec_replay_state(), layer, "spec")
     if fused_norm is not None:

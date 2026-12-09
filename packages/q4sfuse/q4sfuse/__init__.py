@@ -67,6 +67,7 @@ def register() -> None:
         ple_bf16,
         profile,
         qsa_nvfp4,
+        spec_k,
     )
 
     gguf_adapter.install()
@@ -77,6 +78,7 @@ def register() -> None:
     qsa_nvfp4.install()
     ple_bf16.install()
     dfly2.install()
+    spec_k.install()
     profile.install()
 
     # Optional online FP8 dense override (default OFF on v1.6.0, which already runs native

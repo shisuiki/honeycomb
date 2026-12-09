@@ -67,9 +67,73 @@ def register() -> None:
 
     install_ring_conv_hook()
     apply_spec_k()
+    _install_sm70_runtime_compat()
     log.info(
         "inkling_v100: registered Inkling2Loop/Inkling2/DFly2 configs, quant, models, and speculator hook for sm_70"
     )
+
+
+def _install_sm70_runtime_compat() -> None:
+    """Install Volta CUDA 12.8+ conditional-graph stall bypass (1.6.0 backport) & compact_half_topk chunk64."""
+    try:
+        import torch
+        from vllm.v1.worker.gpu.spec_decode import sm70_sparse_target as _st
+
+        if not hasattr(_st, "_volta_cuda128_conditional_graph_stall") and not getattr(
+            _st, "_hc_cu128_patched", False
+        ):
+            parts = (getattr(torch.version, "cuda", None) or "").split(".")
+            if len(parts) >= 2 and (int(parts[0]), int(parts[1])) >= (12, 8):
+                orig_tg = getattr(_st, "try_graph_greedy_draft_rejection", None)
+                orig_cap = getattr(_st, "maybe_capture_sparse_target_graphs", None)
+                if orig_tg is not None:
+                    def _g_tg(model, rej, hidden, *a, **kw):
+                        if hidden.device.type == "cuda" and torch.cuda.get_device_capability(hidden.device) == (7, 0):
+                            return None
+                        return orig_tg(model, rej, hidden, *a, **kw)
+                    _st.try_graph_greedy_draft_rejection = _g_tg
+                if orig_cap is not None:
+                    def _g_cap(spec, *a, **kw):
+                        if spec.device.type == "cuda" and torch.cuda.get_device_capability(spec.device) == (7, 0):
+                            return None
+                        return orig_cap(spec, *a, **kw)
+                    _st.maybe_capture_sparse_target_graphs = _g_cap
+                _st._hc_cu128_patched = True
+    except Exception:
+        pass
+    try:
+        import torch
+        from vllm.model_executor.layers import sm70_compact_topk as _ct
+
+        orig_ct = getattr(_ct, "compact_half_topk", None)
+        if orig_ct is not None and not getattr(orig_ct, "_hc_chunk64_wrapped", False):
+            def _chunked_ct(logits: torch.Tensor):
+                if logits.ndim == 2 and logits.shape[0] <= 64:
+                    return orig_ct(logits)
+                if (
+                    not logits.is_cuda
+                    or logits.dtype != torch.float16
+                    or logits.ndim != 2
+                    or logits.shape[0] <= 0
+                    or logits.stride(1) != 1
+                ):
+                    return None
+                rows = int(logits.shape[0])
+                vals = torch.empty((rows, 64), dtype=torch.float32, device=logits.device)
+                ids = torch.empty((rows, 64), dtype=torch.int64, device=logits.device)
+                for s in range(0, rows, 64):
+                    e = min(s + 64, rows)
+                    res = orig_ct(logits[s:e])
+                    if res is None:
+                        return None
+                    vals[s:e].copy_(res[0])
+                    ids[s:e].copy_(res[1])
+                return vals, ids
+
+            _chunked_ct._hc_chunk64_wrapped = True  # type: ignore[attr-defined]
+            _ct.compact_half_topk = _chunked_ct  # type: ignore[assignment]
+    except Exception:
+        pass
 
 
 def _is_inkling2_dfly2(vllm_config) -> bool:

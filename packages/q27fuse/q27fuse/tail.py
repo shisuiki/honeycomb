@@ -90,9 +90,11 @@ def _ws(dev):
     if w is None:
         import torch
         from .ops import note_alloc                  # [head] logs an allocation inside a CUDA-graph capture
-        w = (note_alloc("tail argmax partials", torch.zeros(128 * SPLITS, dtype=torch.int64, device=dev)),
-             torch.zeros(128, dtype=torch.int32, device=dev))
-        _WS[dev] = w
+        new_w = (note_alloc("tail argmax partials", torch.zeros(128 * SPLITS, dtype=torch.int64, device=dev)),
+                 torch.zeros(128, dtype=torch.int32, device=dev))
+        if not torch.cuda.is_current_stream_capturing():
+            _WS[dev] = new_w
+        return new_w
     return w
 
 
@@ -314,9 +316,16 @@ def _regtop1_comm(proc, rows):
 
 # ---------------------------------------------------------------------------------------------------------- gverify
 def _apply_gverify():
+    import inspect
     import torch
     from vllm.v1.worker.gpu import model_runner as MR
     from vllm.v1.worker.gpu.spec_decode import sm70_greedy_verify as GV
+    if "defer_num_rejected" in inspect.signature(MR.GPUModelRunner.sample).parameters:
+        # 1Cat v1.6.1+ defers num_rejected into postprocess_sampled on pure-decode
+        # steps, skipping get_num_sampled_and_rejected(). Deferring greedy_verify
+        # here would leave sampled/num_sampled uninitialized; v1.6.1 already fuses
+        # num_rejected and uses model.get_top_tokens (our argmax/regtop1 path).
+        return
     orig_msg = MR.maybe_sample_greedy
     orig_nsr = MR.get_num_sampled_and_rejected
 
@@ -348,18 +357,31 @@ def _apply_gverify():
         return GV.SamplerOutput(sampled_token_ids=sampled, logprobs_tensors=None, num_nans=None,
                                 num_sampled=num_sampled)
 
-    def get_num_sampled_and_rejected(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len):
+    def get_num_sampled_and_rejected(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len,
+                                     out_num_rejected=None):
         global _pending
         p, _pending = _pending, None
         if p is None or p[0] is not num_sampled or p[5] is not cu_num_logits:
+            if out_num_rejected is not None:
+                return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len,
+                                out_num_rejected=out_num_rejected)
             return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len)
         _, sampled, target, input_ids, logits_indices, cu = p
         if prefill_len.dtype != torch.int32 or seq_lens.dtype != torch.int32 or idx_mapping.dtype != torch.int32:
             s2, n2 = GV.greedy_verify(target, input_ids[logits_indices], cu, sampled.shape[1] - 1)
             sampled.copy_(s2)
             num_sampled.copy_(n2)
+            if out_num_rejected is not None:
+                return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len,
+                                out_num_rejected=out_num_rejected)
             return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len)
-        num_rejected = torch.empty_like(num_sampled)
+        n = idx_mapping.shape[0]
+        if (out_num_rejected is not None and out_num_rejected.shape[0] >= n
+                and out_num_rejected.dtype == num_sampled.dtype
+                and out_num_rejected.device == num_sampled.device):
+            num_rejected = out_num_rejected[:n]
+        else:
+            num_rejected = torch.empty_like(num_sampled)
         ext().greedy_verify_fused(target, input_ids, logits_indices, cu, seq_lens, prefill_len, idx_mapping, sampled,
                                   num_sampled, num_rejected)
         return num_sampled, num_rejected
@@ -509,16 +531,21 @@ def _apply_h2dc():
 
 # ---------------------------------------------------------------------------------------------------------- accept
 def _apply_accept():
+    import inspect
     import torch
     from vllm.v1.worker.gpu.model_states import mamba_hybrid as MH
     from . import tail_mamba as TM
     C = MH.MambaHybridModelState
     orig = C.postprocess_state
+    has_already = "already_recorded_accepted" in inspect.signature(orig).parameters
 
-    def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None):
+    def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None, *,
+                          already_recorded_accepted=False):
         ctx = getattr(self, "_mamba_ctx", None)
         n = idx_mapping.shape[0]
-        if ("accept" in ACTIVE and isinstance(num_sampled, torch.Tensor) and num_sampled.dtype == torch.int32
+        can_skip = getattr(self, "_pending_postprocess_can_skip", False)
+        if ("accept" in ACTIVE and not already_recorded_accepted and not can_skip
+                and isinstance(num_sampled, torch.Tensor) and num_sampled.dtype == torch.int32
                 and getattr(self, "_align_mode", False) and num_computed_tokens is not None and ctx is not None
                 and ctx.is_initialized and 0 < n <= 256 and idx_mapping.dtype == torch.int32
                 and self.num_accepted_tokens_gpu.dtype == torch.int32
@@ -531,6 +558,9 @@ def _apply_accept():
                               decode_ckpt_slots=getattr(self, "_decode_ckpt_slots_gpu", None),
                               spec_verified=(rep.verified if rep is not None else None))
                 return
+        if has_already:
+            return orig(self, idx_mapping, num_sampled, num_computed_tokens,
+                        already_recorded_accepted=already_recorded_accepted)
         return orig(self, idx_mapping, num_sampled, num_computed_tokens)
 
     C.postprocess_state = postprocess_state

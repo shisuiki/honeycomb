@@ -157,13 +157,31 @@ def install() -> None:
 
         from . import qsa_nvfp4 as _qsa_nvfp4_mod
 
+        # v1.6.1 auto_profile lowered default block_size from 2048 -> 1024, which halves
+        # _split_mtp_concurrent_prefill_cap's block floor (2048 -> 1024) and doubles transient
+        # NVFP4-KV prefill dequantizations under concurrent swarms (-30% B=4/8, 2.2x inj_TTFT).
+        # Preserve block_size=2048 for Q4S_NVFP4_KV unless explicitly overridden via CLI or Q4S_BLOCK_SIZE=auto.
+        bs_env = (os.environ.get("Q4S_BLOCK_SIZE", "2048") or "2048").strip().lower()
+        if _qsa_nvfp4_mod.enabled() and bs_env not in ("auto", "0", "off", "none", "false"):
+            try:
+                target_bs = int(bs_env)
+            except ValueError:
+                target_bs = 2048
+            if "block_size" not in explicit_flags and getattr(engine_args, "block_size", None) != target_bs:
+                engine_args.block_size = target_bs
+                report.applied_defaults["block_size"] = target_bs
+            if "mamba_block_size" not in explicit_flags and getattr(engine_args, "mamba_block_size", None) != target_bs:
+                engine_args.mamba_block_size = target_bs
+                report.applied_defaults["mamba_block_size"] = target_bs
+
         log.info(
-            "q4sfuse.profile: v1.6.0 Q4S profile active (gguf=%s, ep4=True, nvfp4_kv=%s, ple_uva=%s(%s), dfly2=%s, spec=%s)",
+            "q4sfuse.profile: v1.6.0/v1.6.1 Q4S profile active (gguf=%s, ep4=True, nvfp4_kv=%s, ple_uva=%s(%s), dfly2=%s, bs=%s, spec=%s)",
             is_gguf,
             _qsa_nvfp4_mod.enabled(),
             ple_uva_applied,
             ple_label,
             dfly2_active,
+            getattr(engine_args, "block_size", None),
             getattr(engine_args, "speculative_config", None),
         )
         return report

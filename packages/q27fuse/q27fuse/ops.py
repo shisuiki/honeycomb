@@ -108,11 +108,13 @@ def gdn_core_cfg(t: int) -> int:
 
 
 def gdn_core_workspace(dev, n: int) -> torch.Tensor:
-    """zeroed int32 counters (the kernel leaves them zero); one buffer per device, grown never shrunk"""
+    """zeroed int32 counters (the kernel leaves them zero); never overwrite a graph-captured buffer"""
     w = _GC_WS.get(dev)
     if w is None or w.numel() < n * 16:
-        w = note_alloc("gdn_core counters", torch.zeros(max(n, 256) * 16, dtype=torch.int32, device=dev))
-        _GC_WS[dev] = w
+        new_w = note_alloc("gdn_core counters", torch.zeros(max(n, 256) * 16, dtype=torch.int32, device=dev))
+        if w is None and not torch.cuda.is_current_stream_capturing():
+            _GC_WS[dev] = new_w
+        return new_w
     return w
 
 
@@ -237,7 +239,10 @@ PF_PK = int(os.environ.get("Q27_PF_PK", "0") or 0)
 def workspace(dev: torch.device, numel: int) -> torch.Tensor:
     ws = _WS.get(dev)
     if ws is None or ws.numel() < numel:
-        ws = _WS[dev] = note_alloc("prefill dequantisation", torch.empty(numel, dtype=torch.float16, device=dev))
+        new_ws = note_alloc("prefill dequantisation", torch.empty(numel, dtype=torch.float16, device=dev))
+        if ws is None and not torch.cuda.is_current_stream_capturing():
+            _WS[dev] = new_ws
+        return new_ws
     return ws
 
 

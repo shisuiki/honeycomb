@@ -2098,28 +2098,34 @@ def install() -> None:
         return final_hidden_states.view(orig_shape)
 
     def _wrapped_forward_partials(
-        self: Any, hidden_states: torch.Tensor
+        self: Any,
+        hidden_states: torch.Tensor,
+        *,
+        hc_sequence_parallel: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not getattr(self, "_q4s_ep4_gguf_active", False):
             assert orig_forward_partials is not None
+            if hc_sequence_parallel:
+                return orig_forward_partials(self, hidden_states, hc_sequence_parallel=True)
             return orig_forward_partials(self, hidden_states)
         x = hidden_states.view(-1, hidden_states.shape[-1])
-        try:
-            from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+        if not hc_sequence_parallel:
+            try:
+                from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 
-            if use_sm70_decode_graph_semantics():
-                if self.shared_expert is not None and _extract_fused_shared_weights(self) is None:
-                    return torch.ops.vllm.q4s_ep4_gguf_moe_block_pair(
-                        x, self._ep4_gguf_block_key
+                if use_sm70_decode_graph_semantics():
+                    if self.shared_expert is not None and _extract_fused_shared_weights(self) is None:
+                        return torch.ops.vllm.q4s_ep4_gguf_moe_block_pair(
+                            x, self._ep4_gguf_block_key
+                        )
+                    return (
+                        torch.ops.vllm.q4s_ep4_gguf_moe_block_fused(
+                            x, self._ep4_gguf_block_key
+                        ),
+                        None,
                     )
-                return (
-                    torch.ops.vllm.q4s_ep4_gguf_moe_block_fused(
-                        x, self._ep4_gguf_block_key
-                    ),
-                    None,
-                )
-        except Exception:
-            pass
+            except Exception:
+                pass
         return (
             torch.ops.vllm.q4s_ep4_gguf_moe_block_prefill(x, self._ep4_gguf_block_key),
             None,

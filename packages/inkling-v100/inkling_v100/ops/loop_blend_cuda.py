@@ -142,7 +142,8 @@ def _get_scratch(
     done = torch.zeros(_BLEND_MAX_S * 8, dtype=torch.int32, device=device)
     partial = torch.empty(64 * 18, dtype=torch.float32, device=device)
     counters = torch.zeros(2 * 64, dtype=torch.int32, device=device)
-    _SCRATCH[idx] = (hidden, x, sum_sq, done, partial, counters, d_alloc)
+    if entry is None:
+        _SCRATCH[idx] = (hidden, x, sum_sq, done, partial, counters, d_alloc)
     return hidden, x, sum_sq, done, partial, counters
 
 

@@ -1732,6 +1732,29 @@ class Inkling2DFly2Speculator(BaseSpeculator):
 
         if (
             output is None
+            and self.draft_logits is None
+            and grammar_output is None
+            and rejection_sampler is not None
+            and input_batch.num_draft_tokens > 0
+            and (os.environ.get("INK_SPARSE_TARGET", "1") or "1").strip() != "0"
+        ):
+            try:
+                from vllm.v1.worker.gpu.spec_decode import sm70_sparse_target as _st
+
+                output = _st.maybe_sample_sparse_target(
+                    self,
+                    model,
+                    rejection_sampler,
+                    hidden_states,
+                    input_batch,
+                    grammar_output,
+                    allow_graph=True,
+                )
+            except Exception:
+                output = None
+
+        if (
+            output is None
             and self._probabilistic
             and self._dense_local is not None
             and input_batch.num_draft_tokens > 0

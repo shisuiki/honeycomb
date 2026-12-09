@@ -98,7 +98,8 @@ def preallocate_dfly2_workspace(
     alloc_ml = max(need_ml, 32768 * 2)
     o_part = torch.empty((alloc_o,), dtype=torch.float32, device=dev)
     ml_part = torch.empty((alloc_ml,), dtype=torch.float32, device=dev)
-    _WS[key] = (o_part, ml_part)
+    if cur is None:
+        _WS[key] = (o_part, ml_part)
     return o_part, ml_part
 
 

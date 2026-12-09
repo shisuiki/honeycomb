@@ -56,23 +56,96 @@ def apply() -> None:
     if not enabled():
         return
 
-    # 1. Pure-LRU PartialPrefixCache eviction (fixes dead-session zombie pinning at S>=12)
+    # 1. Pure-LRU PartialPrefixCache eviction + Async CoW 3-step deferred-release guard
+    # (fixes both dead-session zombie pinning at S>=12 AND the async CoW same-step free race!)
     try:
         from vllm.v1.core import partial_prefix_cache as PPC
 
         cls = PPC.PartialPrefixCache
         if not getattr(cls, "_q27_apc_patched", False):
+            orig_insert = cls.insert
+            orig_clear = cls.clear
+
+            def _safe_insert(self, entry) -> None:
+                kcm = getattr(self, "_q27_kcm", None)
+                if kcm is not None:
+                    entry._q27_created_step = int(getattr(kcm, "_step", 0))
+                orig_insert(self, entry)
+
+            def _safe_remove(self, key) -> None:
+                entry = self.entries.pop(key)
+                siblings = self.by_parent.get(key[0])
+                if siblings is not None:
+                    siblings.discard(key)
+                    if not siblings:
+                        del self.by_parent[key[0]]
+                self.num_blocks -= entry.owned_blocks
+                for blk in entry.pinned_blocks:
+                    rem = self.pinned_ref_counts.get(blk.block_id, 1) - 1
+                    if rem <= 0:
+                        self.pinned_ref_counts.pop(blk.block_id, None)
+                        self.num_blocks -= 1
+                    else:
+                        self.pinned_ref_counts[blk.block_id] = rem
+
+                owned = [b for blocks in entry.blocks for b in blocks]
+                pinned = list(entry.pinned_blocks)
+                kcm = getattr(self, "_q27_kcm", None)
+                is_clearing = bool(getattr(self, "_q27_clearing", False))
+                if kcm is not None and not is_clearing and owned:
+                    cur_step = int(getattr(kcm, "_step", 0))
+                    created_step = getattr(entry, "_q27_created_step", None)
+                    copy_origins = getattr(kcm, "_copy_origin_this_step", None)
+                    in_origin_map = bool(
+                        copy_origins and any(b.block_id in copy_origins for b in owned)
+                    )
+                    if (
+                        created_step is None
+                        or cur_step < int(created_step) + 3
+                        or in_origin_map
+                    ):
+                        kcm._defer_release(owned)
+                        if pinned:
+                            self.block_pool.free_blocks(pinned)
+                        return
+                self.block_pool.free_blocks(owned + pinned)
+
+            def _safe_touch(self, key) -> None:
+                if key in self.entries:
+                    self.entries.move_to_end(key)
 
             def _lru_evict_one(self, protected=None) -> bool:
                 if not self.entries:
                     return False
+                kcm = getattr(self, "_q27_kcm", None)
+                cur_step = int(getattr(kcm, "_step", 0)) if kcm is not None else 999999
+                # Prefer mature entries (>= 3 steps old) first to avoid deferring in-flight CoW copies.
+                for key, entry in self.entries.items():
+                    if entry is protected:
+                        continue
+                    created = getattr(entry, "_q27_created_step", None)
+                    if created is not None and (cur_step - int(created)) >= 3:
+                        self._remove(key)
+                        return True
                 for key, entry in self.entries.items():
                     if entry is not protected:
                         self._remove(key)
                         return True
                 return False
 
+            def _safe_clear(self) -> None:
+                self._q27_clearing = True
+                try:
+                    orig_clear(self)
+                finally:
+                    self._q27_clearing = False
+
+            if not hasattr(cls, "touch"):
+                cls.touch = _safe_touch
+            cls.insert = _safe_insert
+            cls._remove = _safe_remove
             cls.evict_one = _lru_evict_one
+            cls.clear = _safe_clear
             cls._q27_apc_patched = True
     except Exception as e:  # noqa: BLE001
         log.warning("q27fuse.apc: failed to patch PartialPrefixCache (%r)", e)
@@ -92,6 +165,8 @@ def apply() -> None:
             def _init_partial_prefix_cache(self, hash_block_size: int) -> None:
                 orig_init_partial(self, hash_block_size)
                 if self.partial_cache is not None:
+                    self.partial_cache._q27_kcm = self
+                    self.partial_cache._q27_clearing = False
                     frac = _partial_frac()
                     managers = self.coordinator.single_type_managers
                     num_gpu = int(self.block_pool.num_gpu_blocks)
@@ -199,6 +274,123 @@ def apply() -> None:
             M._materialize_decode_snapshots = _materialize_decode_snapshots
             M._redirect_partial_hit = _redirect_partial_hit
             M._reclaim_partial_blocks = _reclaim_partial_blocks
+            # Belt-and-suspenders guard against duplicate (dst, group_id) CoW copies in one step.
+            if hasattr(M, "take_block_copies_with_groups"):
+                orig_take_copies = M.take_block_copies_with_groups
+
+                def _safe_take_copies(self):
+                    copies, groups = orig_take_copies(self)
+                    if len(copies) <= 1:
+                        return copies, groups
+                    has_groups = len(groups) == len(copies)
+                    last_idx = {}
+                    dup = False
+                    for i, (_, dst) in enumerate(copies):
+                        key = (dst, groups[i] if has_groups else -1)
+                        if key in last_idx:
+                            dup = True
+                        last_idx[key] = i
+                    if not dup:
+                        return copies, groups
+                    keep = sorted(last_idx.values())
+                    return [copies[i] for i in keep], (
+                        [groups[i] for i in keep] if has_groups else groups
+                    )
+
+                M.take_block_copies_with_groups = _safe_take_copies
+            # Backport 1Cat-vLLM v1.6.1 (#1771) _touch_passed_partial_entries on v1.6.0.
+            if not hasattr(M, "_touch_passed_partial_entries") and hasattr(M, "get_computed_blocks"):
+                orig_get_computed = M.get_computed_blocks
+
+                def _touch_passed_partial_entries(self, request, hit_length: int) -> None:
+                    cache = self.partial_cache
+                    if cache is None or not cache.entries or not hit_length:
+                        return
+                    hashed = len(request.block_hashes) * self.hash_block_size
+                    for b in request.prefix_cache_boundaries:
+                        if (
+                            b <= hit_length
+                            and b % self.partial_block_size
+                            and b // self.partial_block_size * self.partial_block_size <= hashed
+                        ):
+                            cache.touch(self._partial_key(request, b))
+                    if request.partial_prefix_entry is not None:
+                        cache.touch(request.partial_prefix_entry.key)
+
+                def _wrapped_get_computed(self, request):
+                    res = orig_get_computed(self, request)
+                    try:
+                        if int(res[1]) > 0:
+                            self._touch_passed_partial_entries(request, int(res[1]))
+                    except Exception:
+                        pass
+                    return res
+
+                M._touch_passed_partial_entries = _touch_passed_partial_entries
+                M.get_computed_blocks = _wrapped_get_computed
             M._q27_apc_patched = True
     except Exception as e:  # noqa: BLE001
         log.warning("q27fuse.apc: failed to patch KVCacheManager (%r)", e)
+
+    # 3. Backport 1Cat-vLLM v1.6.1 Volta CUDA >= 12.8 conditional-graph stall bypass on v1.6.0.
+    try:
+        import torch
+        from vllm.v1.worker.gpu.spec_decode import sm70_sparse_target as _st
+
+        if not hasattr(_st, "_volta_cuda128_conditional_graph_stall") and not getattr(
+            _st, "_hc_cu128_patched", False
+        ):
+            parts = (getattr(torch.version, "cuda", None) or "").split(".")
+            if len(parts) >= 2 and (int(parts[0]), int(parts[1])) >= (12, 8):
+                orig_tg = getattr(_st, "try_graph_greedy_draft_rejection", None)
+                orig_cap = getattr(_st, "maybe_capture_sparse_target_graphs", None)
+                if orig_tg is not None:
+                    def _g_tg(model, rej, hidden, *a, **kw):
+                        if hidden.device.type == "cuda" and torch.cuda.get_device_capability(hidden.device) == (7, 0):
+                            return None
+                        return orig_tg(model, rej, hidden, *a, **kw)
+                    _st.try_graph_greedy_draft_rejection = _g_tg
+                if orig_cap is not None:
+                    def _g_cap(spec, *a, **kw):
+                        if spec.device.type == "cuda" and torch.cuda.get_device_capability(spec.device) == (7, 0):
+                            return None
+                        return orig_cap(spec, *a, **kw)
+                    _st.maybe_capture_sparse_target_graphs = _g_cap
+                _st._hc_cu128_patched = True
+    except Exception:
+        pass
+
+    # 4. Chunk sm70_compact_topk.compact_half_topk across 64-row slices for M > 64.
+    try:
+        import torch
+        from vllm.model_executor.layers import sm70_compact_topk as _ct
+
+        orig_ct = getattr(_ct, "compact_half_topk", None)
+        if orig_ct is not None and not getattr(orig_ct, "_hc_chunk64_wrapped", False):
+            def _chunked_ct(logits: torch.Tensor):
+                if logits.ndim == 2 and logits.shape[0] <= 64:
+                    return orig_ct(logits)
+                if (
+                    not logits.is_cuda
+                    or logits.dtype != torch.float16
+                    or logits.ndim != 2
+                    or logits.shape[0] <= 0
+                    or logits.stride(1) != 1
+                ):
+                    return None
+                rows = int(logits.shape[0])
+                vals = torch.empty((rows, 64), dtype=torch.float32, device=logits.device)
+                ids = torch.empty((rows, 64), dtype=torch.int64, device=logits.device)
+                for s in range(0, rows, 64):
+                    e = min(s + 64, rows)
+                    res = orig_ct(logits[s:e])
+                    if res is None:
+                        return None
+                    vals[s:e].copy_(res[0])
+                    ids[s:e].copy_(res[1])
+                return vals, ids
+
+            _chunked_ct._hc_chunk64_wrapped = True  # type: ignore[attr-defined]
+            _ct.compact_half_topk = _chunked_ct  # type: ignore[assignment]
+    except Exception:
+        pass

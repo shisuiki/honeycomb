@@ -1176,9 +1176,13 @@ class Q4SDFly2Speculator(BaseSpeculator):
         self._graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
         self._graph_pool = None
         self._capture_counts: list[int] = []
+        self._capture_counts_by_k: dict[int, list[int]] = {}
         self._cudagraph_mode = CUDAGraphMode.NONE if hasattr(CUDAGraphMode, "NONE") else None
         self._capture_context = None
         self._use_graphs = (os.environ.get("Q4S_DFLY2_GRAPH", "1") or "1").strip() != "0"
+        self._sparse_target_enabled = (os.environ.get("Q4S_SPARSE_TARGET", "1") or "1").strip() != "0"
+        from . import spec_k as _spec_k
+        self._spec_k_cfg = _spec_k.config()
 
     def set_req_states(self, req_states) -> None:
         self.req_states = req_states
@@ -1196,6 +1200,43 @@ class Q4SDFly2Speculator(BaseSpeculator):
         del input_batch, aux_hidden_states
         if hidden_states.ndim == 2 and hidden_states.shape[1] == H_DIM:
             self._last_post_hc_hidden = hidden_states
+
+    # ------------------------------------------------------------------
+    # Compact Top-K Non-Greedy Target Sampling (1Cat sm70_sparse_target)
+    # Eliminates full-vocab 248K AllGather (up to 31.8 MB/step at B=8 K=7)
+    # and full-vocab 15.9M-element sort/softmax for T>0 top_k<=48 requests
+    # (100% bit-exact with reference tie/cutoff guard; ~1.5-2.0 ms/step win).
+    # Opt-out via Q4S_SPARSE_TARGET=0.
+    # ------------------------------------------------------------------
+    def try_sample_target(
+        self,
+        model: nn.Module,
+        rejection_sampler: Any,
+        hidden_states: torch.Tensor,
+        input_batch: Any,
+        grammar_output: Any,
+        *,
+        allow_graph: bool = True,
+    ):
+        if (
+            self.draft_logits is not None
+            or not self._sparse_target_enabled
+            or rejection_sampler is None
+        ):
+            return None
+        try:
+            from vllm.v1.worker.gpu.spec_decode import sm70_sparse_target as _st
+        except Exception:
+            return None
+        return _st.maybe_sample_sparse_target(
+            self,
+            model,
+            rejection_sampler,
+            hidden_states,
+            input_batch,
+            grammar_output,
+            allow_graph=allow_graph,
+        )
 
     def load_model(self, target_model: nn.Module) -> None:
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
@@ -2126,6 +2167,12 @@ class Q4SDFly2Speculator(BaseSpeculator):
             base.append(self.max_num_reqs)
         return sorted(set(base))
 
+    def _active_k_for(self, num_reqs: int) -> int:
+        if self._spec_k_cfg is None:
+            return self.num_speculative_steps
+        from . import spec_k as _spec_k
+        return _spec_k.k_for(num_reqs, self.num_speculative_steps, self._spec_k_cfg)
+
     def capture(self, captured_attn_states=None) -> None:
         del captured_attn_states
         if not self._use_graphs or self.draft_logits is not None:
@@ -2133,8 +2180,30 @@ class Q4SDFly2Speculator(BaseSpeculator):
         if self._cudagraph_mode is not None and getattr(CUDAGraphMode, "NONE", None) == self._cudagraph_mode:
             return
 
-        self._capture_counts = self._build_capture_buckets()
-        k = self.num_speculative_steps
+        from . import spec_k as _spec_k
+        pairs: list[tuple[int, int]] = []
+        self._capture_counts_by_k = {}
+        if self._spec_k_cfg is not None:
+            rng = _spec_k.ranges(self._spec_k_cfg, self.num_speculative_steps, self.max_num_reqs)
+            for k_val, lo, hi in rng:
+                if k_val <= 0:
+                    continue
+                counts = _spec_k.capture_counts(lo, hi)
+                prev = self._capture_counts_by_k.get(k_val, [])
+                merged = sorted(set(prev) | set(counts))
+                self._capture_counts_by_k[k_val] = merged
+            for k_val, counts in self._capture_counts_by_k.items():
+                for b in counts:
+                    pairs.append((b, k_val))
+            self._capture_counts = sorted({b for b, _ in pairs})
+        else:
+            self._capture_counts = self._build_capture_buckets()
+            k_val = self.num_speculative_steps
+            self._capture_counts_by_k[k_val] = list(self._capture_counts)
+            pairs = [(b, k_val) for b in self._capture_counts]
+
+        if not pairs:
+            return
 
         # Zero static inputs for safe capture (ctx_len=0 -> valid intra-block attention)
         for name in ("anchor_tok", "ctx_len", "ctx_len_8", "anchor_pos", "prev_hidden", "req_slots", "last_tok_idx"):
@@ -2142,31 +2211,37 @@ class Q4SDFly2Speculator(BaseSpeculator):
 
         from vllm.distributed.parallel_state import graph_capture
 
-        ordered = sorted(self._capture_counts, reverse=True)
-        for b in ordered:
-            self._run_dfly2_core(b, k, skip_attn=False)
+        ordered = sorted(pairs, key=lambda bk: (bk[0], bk[1]), reverse=True)
+        for b, k_val in ordered:
+            self._run_dfly2_core(b, k_val, skip_attn=False)
         torch.cuda.synchronize(self.device)
 
         self._graph_pool = torch.cuda.graph_pool_handle()
         with graph_capture(device=self.device, context=self._capture_context) as ctx:
-            for b in ordered:
+            for b, k_val in ordered:
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=self._graph_pool, stream=ctx.stream):
-                    self._run_dfly2_core(b, k, skip_attn=False)
-                self._graphs[(b, k)] = g
+                    self._run_dfly2_core(b, k_val, skip_attn=False)
+                self._graphs[(b, k_val)] = g
         torch.cuda.synchronize(self.device)
         if self.tp_rank == 0:
             log.info(
-                "q4sfuse.dfly2: captured %d FULL CUDA graphs (K=%d, B_pad=%s)",
+                "q4sfuse.dfly2: captured %d FULL CUDA graphs (buckets_by_k=%s)",
                 len(self._graphs),
-                k,
-                self._capture_counts,
+                self._capture_counts_by_k,
             )
+        if self._sparse_target_enabled and self.draft_logits is None:
+            try:
+                from vllm.v1.worker.gpu.spec_decode import sm70_sparse_target as _st
+                _st.maybe_warmup_sparse_target(self)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("q4sfuse.dfly2: sparse target warmup skipped (%s)", exc)
 
     def _pick_graph_b(self, num_reqs: int, k: int) -> int | None:
         if self.draft_logits is not None or not self._graphs:
             return None
-        for b in self._capture_counts:
+        counts = self._capture_counts_by_k.get(k, self._capture_counts)
+        for b in counts:
             if b >= num_reqs and (b, k) in self._graphs:
                 return b
         return None
@@ -2199,7 +2274,7 @@ class Q4SDFly2Speculator(BaseSpeculator):
         del mm_inputs, output_copy_event, sampled_token_ids_cpu, num_sampled_tokens_cpu, all_token_ids_cpu
 
         num_reqs = int(input_batch.num_reqs)
-        k = self.num_speculative_steps
+        k = self._active_k_for(num_reqs)
         if active_spec_steps is not None:
             k = min(k, int(active_spec_steps))
         self._last_k = k

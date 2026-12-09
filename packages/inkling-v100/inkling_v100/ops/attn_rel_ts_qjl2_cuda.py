@@ -18,6 +18,9 @@ _LINEAR_SLOTS: dict[tuple[str, int | None], torch.Tensor] = {}
 _EMPTY_F32_BY_DEV: dict[tuple[str, int | None], torch.Tensor] = {}
 _STAGE_WS_BY_DEV: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _REFINE_WS_BY_DEV: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]] = {}
+_DEDUP_WS_BY_DEV: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]] = {}
+_DEDUP_HT_SIZE = 32768
+_DEDUP_MAX_UNIQUE = 6144
 _ACTIVE_OWNERS: list[Any] = []
 _PREALLOC_INSTALLED = False
 
@@ -170,6 +173,12 @@ def ts_qjl2_refine_max_k_cfg() -> int:
     return max(16, int((os.environ.get("INKLING_TS_REFINE_MAX_K", "") or "256").strip()))
 
 
+def ts_qjl2_refine_dedup_enabled() -> bool:
+    return (os.environ.get("INKLING_TS_REFINE_DEDUP", "1") or "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
 def layer_seeds(prefix: str, pass_idx: int, tp_rank: int) -> tuple[int, int, int]:
     hk = hashlib.sha256(f"ink.tsqjl2.K.{prefix}.p{pass_idx}.r{tp_rank}".encode()).digest()
     hq = hashlib.sha256(f"ink.tsqjl2.QJL.{prefix}.p{pass_idx}.r{tp_rank}".encode()).digest()
@@ -237,8 +246,10 @@ def get_ts_linear_slots(num_tokens: int, device: torch.device) -> torch.Tensor:
     if ls is None or ls.numel() < num_tokens:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(f"TS-QJL2 linear_slots buffer too small for {num_tokens} tokens in capture")
-        ls = torch.arange(max(num_tokens, 8192), dtype=torch.int64, device=device)
-        _LINEAR_SLOTS[key] = ls
+        new_ls = torch.arange(max(num_tokens, 8192), dtype=torch.int64, device=device)
+        if ls is None:
+            _LINEAR_SLOTS[key] = new_ls
+        return new_ls[:num_tokens]
     return ls[:num_tokens]
 
 
@@ -286,9 +297,38 @@ def get_ts_refine_ws(
         ref_p = torch.empty((t_cap * 2, k_cap, 3), dtype=torch.float32, device=device)
         ref_cnt = torch.zeros((t_cap * 2 * 2,), dtype=torch.int32, device=device)
         ref_stats = torch.zeros((2,), dtype=torch.int64, device=device)
-        ws = (lse_buf, ref_meta, ref_p, ref_cnt, ref_stats, t_cap, k_cap)
-        _REFINE_WS_BY_DEV[key] = ws
+        new_ws = (lse_buf, ref_meta, ref_p, ref_cnt, ref_stats, t_cap, k_cap)
+        if ws is None:
+            _REFINE_WS_BY_DEV[key] = new_ws
+        return new_ws[0], new_ws[1], new_ws[2], new_ws[3], new_ws[4]
     return ws[0], ws[1], ws[2], ws[3], ws[4]
+
+
+def get_ts_refine_dedup_ws(
+    device: torch.device,
+    min_tokens: int = 2048,
+    min_max_k: int = 256,
+    slot_bytes: int = 512,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (device.type, device.index)
+    need_bytes = _DEDUP_MAX_UNIQUE * max(16, int(slot_bytes))
+    ws = _DEDUP_WS_BY_DEV.get(key)
+    if ws is None or ws[6] < min_tokens or ws[7] < min_max_k or int(ws[5].numel()) < need_bytes:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("attn_rel_ts_qjl2_cuda: refine dedup workspace too small inside capture")
+        t_cap = max(min_tokens, ws[6] if ws is not None else 2048)
+        k_cap = max(min_max_k, ws[7] if ws is not None else 256)
+        ht_pos = torch.empty((t_cap * 2, k_cap), dtype=torch.int32, device=device)
+        ht_keys = torch.full((_DEDUP_HT_SIZE,), -1, dtype=torch.int32, device=device)
+        ht_vals = torch.empty((_DEDUP_HT_SIZE,), dtype=torch.int32, device=device)
+        uniq_idx = torch.empty((_DEDUP_MAX_UNIQUE,), dtype=torch.int32, device=device)
+        uniq_cnt = torch.zeros((1,), dtype=torch.int32, device=device)
+        gpu_cache = torch.empty((need_bytes,), dtype=torch.uint8, device=device)
+        new_ws = (ht_pos, ht_keys, ht_vals, uniq_idx, uniq_cnt, gpu_cache, t_cap, k_cap)
+        if ws is None:
+            _DEDUP_WS_BY_DEV[key] = new_ws
+        return new_ws[0], new_ws[1], new_ws[2], new_ws[3], new_ws[4], new_ws[5]
+    return ws[0], ws[1], ws[2], ws[3], ws[4], ws[5]
 
 
 def get_pass_seeds(owner_mod: Any, pass_idx: int) -> tuple[int, int, int]:
@@ -380,7 +420,13 @@ def register_ts_owner(owner_mod: Any) -> None:
                         get_ts_stage_ws(dev)
                         preallocate_dec_ws(slots=65536, device=dev)
                         if ts_qjl2_refine_mode_cfg() != "off":
-                            get_ts_refine_ws(dev, min_tokens=2048, min_max_k=ts_qjl2_refine_max_k_cfg())
+                            mk = ts_qjl2_refine_max_k_cfg()
+                            get_ts_refine_ws(dev, min_tokens=2048, min_max_k=mk)
+                            if ts_qjl2_refine_dedup_enabled():
+                                kp, vp = ts_qjl2_host_prec_cfg()
+                                sb = host_plane_bytes(kp) + host_plane_bytes(vp)
+                                if sb > 0 and (sb & 15) == 0:
+                                    get_ts_refine_dedup_ws(dev, min_tokens=2048, min_max_k=mk, slot_bytes=sb)
                         cfg = getattr(self, "vllm_config", None)
                         mseqs = int(cfg.scheduler_config.max_num_seqs) if cfg is not None else 64
                         for owner in _ACTIVE_OWNERS:
@@ -504,11 +550,20 @@ def rel_ts_qjl2_decode_attention_cuda(
     ) = pool
     rmode_i = 0 if refine_mode == "off" else (1 if refine_mode == "v" else 2)
     lse_buf = ref_meta = ref_p = ref_cnt = ref_stats = None
+    dedup_args: tuple[Any, ...] = (None, None, None, None, None, None)
     if rmode_i > 0:
         lse_buf, ref_meta, ref_p, ref_cnt, rstats_t = get_ts_refine_ws(
             q.device, min_tokens=max(T_total, num_actual_tokens), min_max_k=int(refine_max_k)
         )
         ref_stats = rstats_t if track_stats else None
+        sb_rt = host_plane_bytes(host_k_prec) + host_plane_bytes(host_v_prec)
+        if num_actual_tokens >= 2 and ts_qjl2_refine_dedup_enabled() and sb_rt > 0 and (sb_rt & 15) == 0:
+            dedup_args = get_ts_refine_dedup_ws(
+                q.device,
+                min_tokens=max(T_total, num_actual_tokens),
+                min_max_k=int(refine_max_k),
+                slot_bytes=sb_rt,
+            )
     ext.attn_rel_ts_qjl2_dec_forward(
         q,
         key_cache.view(torch.uint8),
@@ -556,6 +611,7 @@ def rel_ts_qjl2_decode_attention_cuda(
         ref_p,
         ref_cnt,
         ref_stats,
+        *dedup_args,
     )
 
 

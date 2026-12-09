@@ -84,8 +84,11 @@ _SPLIT_WS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 # (lse_buf [cap, H], ref_meta [cap, max_k, 4], ref_p [cap, max_k, H], ref_cnt [2*cap]) (~0.5 MiB/GPU).
 _REFINE_WS: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _REFINE_DEDUP_WS: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_REFINE_SCORES_WS: dict[tuple[int, int], torch.Tensor] = {}
 _REFINE_DEDUP_HT_SIZE = 32768
 _REFINE_DEDUP_MAX_UNIQUE = 6144
+_REFINE_SCORES_MAX_M = 128
+_REFINE_SCORES_MAX_W = 2051
 # Per-device static DCP=2 FP32 partial buffers (H_q=8) when vLLM's shared buffer is FP16 or H=12.
 _DCP_H8_BUFS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -385,6 +388,45 @@ def _refine_dedup_enabled() -> bool:
         "no",
         "off",
     )
+
+
+def _refine_score_sieve_enabled() -> bool:
+    return (os.environ.get("Q4S_QSA_SCORE_SIEVE", "1") or "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _get_refine_scores_workspace(
+    device: torch.device,
+    rows: int,
+    width: int,
+    num_heads: int,
+) -> torch.Tensor | None:
+    """Return compact contiguous L2-resident Stage-A score view `[rows, width, H_q]` (~0.5 MiB at M=64 W=512)."""
+    if not _refine_score_sieve_enabled():
+        return None
+    if rows <= 0 or rows > _REFINE_SCORES_MAX_M or width <= 0 or width > _REFINE_SCORES_MAX_W:
+        return None
+    # At tiny M<=8 & narrow W<=512, Stage-A score-write overhead (+0.7us) exceeds narrow sieve savings.
+    if rows <= 8 and width <= 512:
+        return None
+    h = int(num_heads)
+    need = int(rows) * int(width) * h
+    idx = device.index if device.index is not None else 0
+    key = (idx, h)
+    ws = _REFINE_SCORES_WS.get(key)
+    if ws is not None:
+        return ws[:need].view(int(rows), int(width), h) if int(ws.numel()) >= need else None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    cap_elems = _REFINE_SCORES_MAX_M * _REFINE_SCORES_MAX_W * h
+    with torch.cuda.device(device):
+        ws = torch.empty((cap_elems,), dtype=torch.float32, device=device)
+    _REFINE_SCORES_WS[key] = ws
+    return ws[:need].view(int(rows), int(width), h)
 
 
 def _get_refine_dedup_workspace(
@@ -714,7 +756,9 @@ class Q4SNvFp4LayerState:
             q_in.device, m_rows, h_q, self.host_refine_max_k
         )
         use_lse = lse if lse is not None else lse_ws[:m_rows]
-        # Stage A: emit ungated NVFP4 output + exact base-2 LSE (required by sieve & K-refinement).
+        eff_w = _REFINE_SCORES_MAX_W if dense_short_context else (int(idx_c.shape[1]) if idx_c is not None else 0)
+        scores_ws = _get_refine_scores_workspace(q_in.device, m_rows, eff_w, h_q)
+        # Stage A: emit ungated NVFP4 output + exact base-2 LSE (+ L2 score buffer to eliminate sieve K re-scan!).
         nvfp4_ext().q4s_nvfp4_qsa_attn(
             q_in,
             idx_c,
@@ -735,8 +779,9 @@ class Q4SNvFp4LayerState:
             self.phys_to_gpu,
             self.host_nvfp4,
             self.host_gscale,
+            scores_ws,
         )
-        # Stage B: O(1) sieve over <=2,051 QSA tokens + deduplicated Host-UVA INT8/FP16 V (or K+V) residual + gate!
+        # Stage B: O(1) L2-score sieve + deduplicated Host-UVA INT8/FP16 V (or K+V) residual + gate!
         dedup_args: tuple[Any, ...] = (None, None, None, None, None)
         if m_rows >= 2 and _refine_dedup_enabled() and (self.host_slot_bytes & 15) == 0:
             dedup_args = _get_refine_dedup_workspace(q_in.device, self.host_slot_bytes)
@@ -770,6 +815,7 @@ class Q4SNvFp4LayerState:
             self.host_k_prec,
             self.host_v_prec,
             *dedup_args,
+            scores_ws,
         )
         if lse is not None and not self.host_refine_k and not lse_base2:
             lse[:m_rows].mul_(math.log(2.0))
@@ -1505,6 +1551,13 @@ def install() -> None:
         max_cap = max(256, int(getattr(self, "host_kv_decode_rows", 64)))
         if state.host_kv16 is not None and state.host_kv16_planes > 0:
             _get_refine_workspace(kv_cache.device, max_cap, h_eff, state.host_refine_max_k)
+            if _refine_score_sieve_enabled():
+                _get_refine_scores_workspace(
+                    kv_cache.device,
+                    min(_REFINE_SCORES_MAX_M, max_cap),
+                    min(_REFINE_SCORES_MAX_W, state.topk_width),
+                    h_eff,
+                )
             if _refine_dedup_enabled() and state.host_slot_bytes > 0 and (state.host_slot_bytes & 15) == 0:
                 _get_refine_dedup_workspace(kv_cache.device, state.host_slot_bytes)
         if getattr(self, "qsa_dcp_sharded", False):
@@ -1755,14 +1808,17 @@ def install() -> None:
             output.zero_()
             return
 
-        # v1.6.0 Device-KV HMMA Prefill Fast Path (`M > 64`, eager):
-        # Transiently dequantize the `U` unique referenced NVFP4 blocks (`~45-120 us` for 32K,
-        # `32 MB` reused across all 10 layers) and invoke v1.6.0's native SM70 HMMA D=256 Page4
-        # sparse or Flash-V100 dense causal prefill kernels on exact NVFP4-dequantized values!
+        # v1.6.0 Device-KV HMMA Prefill Fast Path (`M > 64` & `max_query_len > 32`, eager):
+        # Transiently dequantize the `U` unique referenced NVFP4 blocks (`~45-120 us` for 32K)
+        # and invoke v1.6.0's native SM70 HMMA D=256 Page4 sparse or Flash-V100 dense causal prefill!
+        # Guard on `max_query_len > 32` so multi-req decode (`B=9..16, M=65..128, max_q<=16`) stays
+        # on native NVFP4 + HostRefine with ZERO `torch.unique` CPU syncs and ZERO 100-block dequant!
         max_deq_blks = _prefill_dequant_max_tokens() // state.block_size
+        max_q_len = int(getattr(main_metadata, "max_query_len", 0) or 0)
         if (
             not self.host_kv_enabled
             and num_tokens > 64
+            and (max_q_len == 0 or max_q_len > 32)
             and not is_capturing
             and max_deq_blks > 0
             and self.kv_cache_dtype in ("auto", "float16")
@@ -1788,28 +1844,47 @@ def install() -> None:
                     compact_bt = _get_arange_i32(bt_full.device, n_cols).unsqueeze(0)
                     u_cnt = n_cols
                 else:
-                    bt_sub = bt_full[:num_reqs, :n_cols]
-                    req_blks = (seq_lens[:num_reqs] + (state.block_size - 1)) // state.block_size
-                    col_ids = _get_arange_i32(bt_sub.device, n_cols).unsqueeze(0)
-                    valid_mask = (
-                        (col_ids < req_blks.unsqueeze(1))
-                        & (bt_sub >= 0)
-                        & (bt_sub < state.gpu_blocks)
+                    # Cache `(uniq_blks, compact_bt, u_cnt)` on `fc` across all 10 QSA layers in
+                    # this forward step (identical block_table & seq_lens -> 10x -> 1x torch.unique!).
+                    step_key = (
+                        int(bt_full.data_ptr()),
+                        int(seq_lens.data_ptr()),
+                        num_reqs,
+                        n_cols,
+                        max_sl,
+                        state.gpu_blocks,
+                        max_deq_blks,
                     )
-                    valid_vals = bt_sub[valid_mask]
-                    if valid_vals.numel() > 0:
-                        uniq_blks, inv = torch.unique(
-                            valid_vals, sorted=False, return_inverse=True
+                    step_cache = getattr(fc, "_q4s_qsa_uniq_blk_cache", None)
+                    if step_cache is not None and step_cache[0] == step_key:
+                        _, uniq_blks, compact_bt, u_cnt = step_cache
+                    else:
+                        bt_sub = bt_full[:num_reqs, :n_cols]
+                        req_blks = (seq_lens[:num_reqs] + (state.block_size - 1)) // state.block_size
+                        col_ids = _get_arange_i32(bt_sub.device, n_cols).unsqueeze(0)
+                        valid_mask = (
+                            (col_ids < req_blks.unsqueeze(1))
+                            & (bt_sub >= 0)
+                            & (bt_sub < state.gpu_blocks)
                         )
-                        u_cnt = int(uniq_blks.numel())
-                        if 1 <= u_cnt <= max_deq_blks:
-                            compact_bt = torch.zeros(
-                                (num_reqs, n_cols), dtype=torch.int32, device=bt_sub.device
+                        valid_vals = bt_sub[valid_mask]
+                        if valid_vals.numel() > 0:
+                            uniq_blks, inv = torch.unique(
+                                valid_vals, sorted=False, return_inverse=True
                             )
-                            compact_bt[valid_mask] = inv.to(torch.int32)
-                        else:
-                            uniq_blks = None
-                            compact_bt = None
+                            u_cnt = int(uniq_blks.numel())
+                            if 1 <= u_cnt <= max_deq_blks:
+                                compact_bt = torch.zeros(
+                                    (num_reqs, n_cols), dtype=torch.int32, device=bt_sub.device
+                                )
+                                compact_bt[valid_mask] = inv.to(torch.int32)
+                            else:
+                                uniq_blks = None
+                                compact_bt = None
+                        try:
+                            fc._q4s_qsa_uniq_blk_cache = (step_key, uniq_blks, compact_bt, u_cnt)
+                        except Exception:
+                            pass
 
                 if uniq_blks is not None and compact_bt is not None and 1 <= u_cnt <= max_deq_blks:
                     tmp_kv = torch.empty(

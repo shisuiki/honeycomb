@@ -953,6 +953,152 @@ def install() -> None:
             GgufCls.embedding_lookup = _patched_g_lookup
             GgufCls._q4s_gguf_ple_patched = True
 
+    # v1.6.1+ Layer-0/Layer-1 async PLE pinned-host prefetch compatibility & UVA acceleration:
+    # Stock v1.6.1's `qwen4_exp_ple_prefetch_start` checks `isinstance(table, Qwen4ExpPinnedHostEmbedding)`
+    # and runs `qwen38_ple_gather_pinned_fp8_sm70_out` (128 B/row FP8 E4M3) directly on host_ptr,
+    # which would misread our Q8_0 (136B) / FP8_G32 (136B) / BF16 (256B) tables AND skips GGUF PLE!
+    # Override the op's CUDA impl to dispatch our zero-spill `ple_uva_gather` on `aux_stream`
+    # for BOTH NVFP4 and GGUF UVA tables (falling back to disabling prefetch if override fails).
+    PLELayerCls = getattr(ple_mod, "Qwen4ExpPLELayer", None)
+    if (
+        PLELayerCls is not None
+        and hasattr(PLELayerCls, "_supports_sm70_ple_prefetch")
+        and not getattr(PLELayerCls, "_q4s_ple_prefetch_patched", False)
+    ):
+        orig_supports_prefetch = PLELayerCls._supports_sm70_ple_prefetch
+        orig_prefetch_start = getattr(ple_mod, "qwen4_exp_ple_prefetch_start", None)
+        prefetch_impl_ok = False
+
+        if orig_prefetch_start is not None:
+            try:
+                from vllm.forward_context import get_forward_context
+                from vllm.utils.torch_utils import vllm_lib
+
+                def _q4s_uva_ple_prefetch_start(
+                    input_ids: torch.Tensor,
+                    query_start_loc: torch.Tensor,
+                    ngram_context: torch.Tensor,
+                    layer_name: str,
+                ) -> torch.Tensor:
+                    layer = get_forward_context().no_compile_layers[layer_name]
+                    ple_emb = getattr(layer, "ple_embedding", None)
+                    table = getattr(ple_emb, "ngram_embedding", None)
+                    is_uva = bool(
+                        getattr(table, "_q4s_bf16_ple", False)
+                        or getattr(table, "_q4s_gguf_ple_uva", False)
+                    )
+                    mode = getattr(table, "_q4s_ple_mode", None)
+                    if not is_uva or mode is None:
+                        return orig_prefetch_start(
+                            input_ids, query_start_loc, ngram_context, layer_name
+                        )
+                    token = input_ids.new_empty((1,), dtype=torch.uint8)
+                    state = getattr(layer, "_sm70_ple_prefetch_state", None)
+                    if state is not None:
+                        state["active"] = False
+                    ids_1d = input_ids.reshape(-1)
+                    m = int(ids_1d.shape[0])
+                    max_m = int(getattr(ple_mod, "_PLE_PREFETCH_MAX_TOKENS", 64))
+                    if (
+                        not (1 <= m <= max_m)
+                        or not ids_1d.is_cuda
+                        or is_offload_process()
+                        or getattr(layer, "_sm70_hcx_diagnostics", False)
+                        or getattr(table, "_disk_rows", 0) != 0
+                        or getattr(table, "_host_rows", 0) == 0
+                        or getattr(table, "_device_rows", 0) != 0
+                    ):
+                        return token
+                    device = ids_1d.device
+                    dev_idx = (
+                        torch.accelerator.current_device_index()
+                        if device.index is None
+                        else int(device.index)
+                    )
+                    host_ptr = table._accelerator_weight_ptrs.get(dev_idx)
+                    if host_ptr is None:
+                        table.get_accelerator_weight(device)
+                        host_ptr = table._accelerator_weight_ptrs.get(dev_idx)
+                    if host_ptr is None:
+                        return token
+                    state = ple_mod._ensure_ple_prefetch_state(
+                        layer, device, ple_emb.embedding_dim, table._output_dtype
+                    )
+                    cur_stream = torch.cuda.current_stream(device)
+                    aux_stream = state["stream"]
+                    state["ev_start"].record(cur_stream)
+                    out_slice = state["buf"][:m]
+                    ext = load_ple_uva_ext()
+                    with torch.cuda.stream(aux_stream):
+                        aux_stream.wait_event(state["ev_start"])
+                        ngram_ids = ple_emb.compute_ngram_ids(
+                            ids_1d, query_start_loc, ngram_context
+                        )
+                        input_mask = None
+                        masked_input = ngram_ids
+                        if table.tp_size > 1:
+                            masked_input, input_mask = ple_mod.get_masked_input_and_mask(
+                                ngram_ids,
+                                table.shard_indices.org_vocab_start_index,
+                                table.shard_indices.org_vocab_end_index,
+                                table.shard_indices.num_org_vocab_padding,
+                                table.shard_indices.added_vocab_start_index,
+                                table.shard_indices.added_vocab_end_index,
+                            )
+                        flat_ids = masked_input.long().reshape(-1).contiguous()
+                        out_flat = out_slice.view(-1, table.embedding_dim)
+                        ext.ple_uva_gather(int(host_ptr), flat_ids, out_flat, int(mode))
+                        if input_mask is not None:
+                            out_slice.view(
+                                m, ple_emb.ngram_heads, table.embedding_dim
+                            ).masked_fill_(input_mask.unsqueeze(-1), 0)
+                        state["ev_done"].record(aux_stream)
+                    state["active"] = True
+                    return token
+
+                vllm_lib.impl(
+                    "qwen4_exp_ple_prefetch_start",
+                    _q4s_uva_ple_prefetch_start,
+                    dispatch_key="CUDA",
+                    allow_override=True,
+                )
+                ple_mod.qwen4_exp_ple_prefetch_start = _q4s_uva_ple_prefetch_start
+                prefetch_impl_ok = True
+            except Exception as exc:
+                log.warning(
+                    "q4sfuse.ple_bf16: could not override v1.6.1 qwen4_exp_ple_prefetch_start (%s); "
+                    "disabling v1.6.1 prefetch on UVA tables to guarantee correctness",
+                    exc,
+                )
+
+        def _patched_supports_sm70_ple_prefetch(self: Any) -> bool:
+            ple_emb = getattr(self, "ple_embedding", None)
+            table = getattr(ple_emb, "ngram_embedding", None)
+            is_uva = bool(
+                getattr(table, "_q4s_bf16_ple", False)
+                or getattr(table, "_q4s_gguf_ple_uva", False)
+            )
+            if is_uva:
+                if not prefetch_impl_ok:
+                    return False
+                if getattr(self, "_sm70_hcx_diagnostics", False):
+                    return False
+                if getattr(ple_emb, "_is_cpu_offloaded", False):
+                    return False
+                return bool(
+                    getattr(table, "_disk_rows", 0) == 0
+                    and getattr(table, "_host_rows", 0) > 0
+                    and getattr(table, "_device_rows", 0) == 0
+                )
+            return orig_supports_prefetch(self)
+
+        PLELayerCls._supports_sm70_ple_prefetch = _patched_supports_sm70_ple_prefetch
+        PLELayerCls._q4s_ple_prefetch_patched = True
+        log.info(
+            "q4sfuse.ple_bf16: hooked v1.6.1 Layer-0/Layer-1 async PLE prefetch (uva_aux_stream=%s)",
+            prefetch_impl_ok,
+        )
+
     log.info(
         "q4sfuse.ple_bf16: installed SM70 UVA PLE hook (setting=%s, nvfp4=%s, gguf=%s, bf16_dir=%s)",
         ple_prec_setting(),

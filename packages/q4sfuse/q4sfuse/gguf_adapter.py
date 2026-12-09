@@ -97,7 +97,44 @@ def install() -> None:
                 regular[raw] = name
 
         # 1. Yield all standard tensors via upstream Qwen4ExpAdapter.
+        # On 1Cat-vLLM v1.6.1+, `expand_shared_inputs` already splits `attn_qkv_gate` and
+        # `ssm_beta_alpha` before `build_name_map`. On UD-Q8_K_XL where `in_proj_qkv` is BF16
+        # and `in_proj_b`/`in_proj_a` are Q8_0, still promote the tiny 1 MiB `in_proj_b`/`a`
+        # to FP16 so both stay on native UnquantizedLinearMethod (FP16 GDN prefill fast-path).
+        floating_types = (
+            gguf.GGMLQuantizationType.F32,
+            gguf.GGMLQuantizationType.F16,
+            gguf.GGMLQuantizationType.BF16,
+        )
+        dtype_to_gguf = {
+            torch.float16: int(gguf.GGMLQuantizationType.F16),
+            torch.float32: int(gguf.GGMLQuantizationType.F32),
+            torch.bfloat16: int(gguf.GGMLQuantizationType.BF16),
+        }
+        pre_split_float_prefixes: set[str] = set()
+        for raw, name in regular.items():
+            if name.endswith(".linear_attn.in_proj_qkv.weight"):
+                if tensors[raw].tensor_type in floating_types:
+                    pre_split_float_prefixes.add(name.removesuffix(".in_proj_qkv.weight"))
+        promote_pre_split_ba: list[tuple[str, str]] = []
+        if pre_split_float_prefixes:
+            filtered_regular: dict[str, str] = {}
+            for raw, name in regular.items():
+                if name.endswith((".linear_attn.in_proj_b.weight", ".linear_attn.in_proj_a.weight")):
+                    pfx = name.rsplit(".", 2)[0]
+                    if pfx in pre_split_float_prefixes and tensors[raw].tensor_type not in floating_types:
+                        promote_pre_split_ba.append((raw, name))
+                        continue
+                filtered_regular[raw] = name
+            regular = filtered_regular
+
         yield from orig_weights(self, tensors, regular, dtype)
+
+        for raw, name in promote_pre_split_ba:
+            yield name.removesuffix(".weight") + ".qweight_type", torch.tensor(dtype_to_gguf[dtype])
+        for raw, name in promote_pre_split_ba:
+            w = self.restore(name, self._dense(tensors[raw], dtype))
+            yield name.removesuffix(".weight") + ".qweight", w.contiguous()
 
         # 1b. Emit GGUF PLE table accepting 512-padded (160,003,584) as well as 128-padded (160,003,200).
         if table_entry is not None:
@@ -128,17 +165,6 @@ def install() -> None:
             prefix = name.removesuffix(".ngram_embedding.weight")
             for constant, values in constants.items():
                 yield f"{prefix}.{constant}", torch.tensor(values, dtype=torch.int64)
-
-        floating_types = (
-            gguf.GGMLQuantizationType.F32,
-            gguf.GGMLQuantizationType.F16,
-            gguf.GGMLQuantizationType.BF16,
-        )
-        dtype_to_gguf = {
-            torch.float16: int(gguf.GGMLQuantizationType.F16),
-            torch.float32: int(gguf.GGMLQuantizationType.F32),
-            torch.bfloat16: int(gguf.GGMLQuantizationType.BF16),
-        }
 
         # 2. Emit ALL qweight_type descriptors for split linear projections BEFORE payloads.
         # Track layers whose `attn_qkv_gate` is floating-point (e.g. UD-Q8_K_XL BF16 GDN):

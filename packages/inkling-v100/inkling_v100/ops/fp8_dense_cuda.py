@@ -116,8 +116,10 @@ def load_fp8_dense_ext(verbose: bool = False, force_rebuild: bool = False):
 def preallocate_fp8_dequant_ws(device: torch.device, max_elems: int = 2176 * 2304) -> torch.Tensor:
     ws = _DEQUANT_WS.get(device)
     if ws is None or ws.numel() < max_elems:
-        ws = torch.empty(max_elems, dtype=torch.float16, device=device)
-        _DEQUANT_WS[device] = ws
+        new_ws = torch.empty(max_elems, dtype=torch.float16, device=device)
+        if ws is None and not torch.cuda.is_current_stream_capturing():
+            _DEQUANT_WS[device] = new_ws
+        return new_ws
     return ws
 
 

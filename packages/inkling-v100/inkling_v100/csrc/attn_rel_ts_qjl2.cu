@@ -2624,6 +2624,129 @@ k_ink_ts_sieve(
   }
 }
 
+// Batch-wide GPU-HBM deduplication for Inkling Host-UVA KV refinement.
+// Uses a separate `dedup_ht_pos` [M*2, max_k] int32 buffer so `ref_meta.w` (`col` for rel-bias)
+// remains untouched, and packs planar host sub-page [16xK, 16xV] into contiguous per-unique-token
+// GPU HBM cache slots `[K (if copy_k) | V]` via coalesced uint4 PCIe loads.
+__global__ void __launch_bounds__(128)
+k_ink_ts_refine_dedup_insert(
+    const int4* __restrict__ ref_meta,
+    const int* __restrict__ ref_cnt,
+    int* __restrict__ dedup_ht_pos,
+    int* __restrict__ ht_keys,
+    int* __restrict__ ht_vals,
+    int* __restrict__ uniq_tok_idx,
+    int* __restrict__ uniq_cnt,
+    int max_k,
+    int ht_mask,
+    int max_unique) {
+  const int th = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int hi_cap = max(1, max_k >> 1);
+  const int lo_cap = max_k - hi_cap;
+  const int k_hi = min(ref_cnt[2 * th + 0], hi_cap);
+  const int k_lo = min(ref_cnt[2 * th + 1], lo_cap);
+  const int K = k_hi + k_lo;
+
+  for (int k_ord = tid; k_ord < K; k_ord += 128) {
+    const int idx = (k_ord < k_hi) ? k_ord : (hi_cap + (k_ord - k_hi));
+    const size_t m_off = (size_t)th * max_k + idx;
+    const int4 meta = ref_meta[m_off];
+    const int tok_idx = meta.x * PT + meta.y;
+    int out_pos = -1;
+    if (tok_idx >= 0) {
+      const uint32_t h0 = ((uint32_t)tok_idx * 2654435761u) & (uint32_t)ht_mask;
+      for (int step = 0; step < 64; step++) {
+        const int pos = (int)((h0 + (uint32_t)step) & (uint32_t)ht_mask);
+        const int cur = ht_keys[pos];
+        if (cur == tok_idx) {
+          out_pos = pos;
+          break;
+        }
+        if (cur == -1) {
+          const int prev = atomicCAS(&ht_keys[pos], -1, tok_idx);
+          if (prev == -1) {
+            const int u = atomicAdd(uniq_cnt, 1);
+            if (u < max_unique) {
+              uniq_tok_idx[u] = tok_idx;
+              ht_vals[pos] = u;
+            } else {
+              ht_vals[pos] = -1;
+            }
+            out_pos = pos;
+            break;
+          }
+          if (prev == tok_idx) {
+            out_pos = pos;
+            break;
+          }
+        }
+      }
+    }
+    dedup_ht_pos[m_off] = out_pos;
+  }
+}
+
+__global__ void __launch_bounds__(128)
+k_ink_ts_refine_prefetch_host(
+    const uint8_t* __restrict__ host_slab,
+    uint8_t* __restrict__ gpu_cache,
+    const int* __restrict__ uniq_tok_idx,
+    const int* __restrict__ uniq_cnt,
+    int h_kb,
+    int h_vb,
+    bool copy_k,
+    int max_unique) {
+  const int U = min(uniq_cnt[0], max_unique);
+  if (U <= 0) return;
+  const int gw = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+  const int total_warps = (int)gridDim.x * 4;
+  const int lane = (int)threadIdx.x & 31;
+  const int64_t h_sub = (int64_t)PT * (h_kb + h_vb);
+  const int cache_v_off = copy_k ? h_kb : 0;
+  const int cache_stride = cache_v_off + h_vb;
+  const int nk4 = h_kb >> 4;
+  const int nv4 = h_vb >> 4;
+
+  for (int u = gw; u < U; u += total_warps) {
+    const int tok_idx = __ldg(uniq_tok_idx + u);
+    const int sub_h_id = tok_idx >> 4;
+    const int sub_off = tok_idx & 15;
+    const uint8_t* host_sub = host_slab + (int64_t)sub_h_id * h_sub;
+    uint8_t* dst = gpu_cache + (int64_t)u * cache_stride;
+    if (copy_k) {
+      const uint4* sk4 = reinterpret_cast<const uint4*>(host_sub + (int64_t)sub_off * h_kb);
+      uint4* dk4 = reinterpret_cast<uint4*>(dst);
+      for (int i = lane; i < nk4; i += 32) {
+        dk4[i] = ldg16(sk4 + i);
+      }
+    }
+    const uint4* sv4 = reinterpret_cast<const uint4*>(host_sub + (int64_t)PT * h_kb + (int64_t)sub_off * h_vb);
+    uint4* dv4 = reinterpret_cast<uint4*>(dst + cache_v_off);
+    for (int i = lane; i < nv4; i += 32) {
+      dv4[i] = ldg16(sv4 + i);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(128)
+k_ink_ts_refine_dedup_reset(
+    int* __restrict__ ht_keys,
+    int* __restrict__ uniq_cnt,
+    int ht_size) {
+  const int idx = (int)blockIdx.x * 128 + (int)threadIdx.x;
+  const int n4 = ht_size >> 2;
+  const int stride = (int)gridDim.x * 128;
+  int4* k4 = reinterpret_cast<int4*>(ht_keys);
+  const int4 neg1 = make_int4(-1, -1, -1, -1);
+  for (int i = idx; i < n4; i += stride) {
+    k4[i] = neg1;
+  }
+  if (idx == 0) {
+    uniq_cnt[0] = 0;
+  }
+}
+
 template <int K_PREC, int V_PREC, bool REFINE_K>
 __global__ void __launch_bounds__(96, 8)
 k_ink_ts_host_refine_gather_apply(
@@ -2637,6 +2760,9 @@ k_ink_ts_host_refine_gather_apply(
     const int4* __restrict__ ref_meta,
     const float* __restrict__ ref_p,
     int* __restrict__ ref_cnt,
+    const uint8_t* __restrict__ dedup_gpu_cache,
+    const int* __restrict__ dedup_ht_pos,
+    const int* __restrict__ dedup_ht_vals,
     const __half* __restrict__ gate,
     const __half* __restrict__ sinks,
     __half* __restrict__ out,
@@ -2740,11 +2866,27 @@ k_ink_ts_host_refine_gather_apply(
       idx_t[t] = val_t[t] ? map_slot(k0 + bi) : 0;
       meta_t[t] = val_t[t] ? ref_meta[(size_t)th * max_k + idx_t[t]] : make_int4(0, 0, 0, 0);
       if (val_t[t]) {
-        const uint8_t* host_sub = host_slab + (int64_t)meta_t[t].x * H_SUB;
-        if constexpr (REFINE_K) {
-          rk_t[t] = issue_host_plane<K_PREC>(host_sub + (int64_t)meta_t[t].y * H_KB, lane);
+        const int u_id = (dedup_gpu_cache != nullptr)
+                             ? [&]() {
+                                 const int hp = dedup_ht_pos[(size_t)th * max_k + idx_t[t]];
+                                 return (hp >= 0) ? __ldg(dedup_ht_vals + hp) : -1;
+                               }()
+                             : -1;
+        if (u_id >= 0) {
+          constexpr int CACHE_V_OFF = REFINE_K ? H_KB : 0;
+          constexpr int CACHE_STRIDE = CACHE_V_OFF + H_VB;
+          const uint8_t* cptr = dedup_gpu_cache + (int64_t)u_id * CACHE_STRIDE;
+          if constexpr (REFINE_K) {
+            rk_t[t] = issue_host_plane<K_PREC>(cptr, lane);
+          }
+          rv_t[t] = issue_host_plane<V_PREC>(cptr + CACHE_V_OFF, lane);
+        } else {
+          const uint8_t* host_sub = host_slab + (int64_t)meta_t[t].x * H_SUB;
+          if constexpr (REFINE_K) {
+            rk_t[t] = issue_host_plane<K_PREC>(host_sub + (int64_t)meta_t[t].y * H_KB, lane);
+          }
+          rv_t[t] = issue_host_plane<V_PREC>(host_sub + (int64_t)PT * H_KB + (int64_t)meta_t[t].y * H_VB, lane);
         }
-        rv_t[t] = issue_host_plane<V_PREC>(host_sub + (int64_t)PT * H_KB + (int64_t)meta_t[t].y * H_VB, lane);
       }
     }
 
@@ -3046,7 +3188,13 @@ void attn_rel_ts_qjl2_dec_forward(
     c10::optional<torch::Tensor> ref_meta = c10::nullopt,
     c10::optional<torch::Tensor> ref_p = c10::nullopt,
     c10::optional<torch::Tensor> ref_cnt = c10::nullopt,
-    c10::optional<torch::Tensor> ref_stats = c10::nullopt) {
+    c10::optional<torch::Tensor> ref_stats = c10::nullopt,
+    c10::optional<torch::Tensor> dedup_ht_pos = c10::nullopt,
+    c10::optional<torch::Tensor> dedup_ht_keys = c10::nullopt,
+    c10::optional<torch::Tensor> dedup_ht_vals = c10::nullopt,
+    c10::optional<torch::Tensor> dedup_uniq_idx = c10::nullopt,
+    c10::optional<torch::Tensor> dedup_uniq_cnt = c10::nullopt,
+    c10::optional<torch::Tensor> dedup_gpu_cache = c10::nullopt) {
   int64_t num_blocks = 0, page = 0, blk_stride = 0;
   check_ts_cache(key_cache, value_cache, "attn_rel_ts_qjl2_dec_forward", num_blocks, page, blk_stride);
   const int B = (int)cache_seqlens.size(0);
@@ -3174,6 +3322,53 @@ void attn_rel_ts_qjl2_dec_forward(
         q.stride(0), q.stride(1), rel_logits.stride(0), rel_logits.stride(1),
         sl2, (float)refine_eps, (uint32_t)seed_k);
 
+    const int h_kb = host_plane_bytes((int)host_k_prec);
+    const int h_vb = host_plane_bytes((int)host_v_prec);
+    const int cache_stride = (refine_k ? h_kb : 0) + h_vb;
+    const bool use_dedup =
+        (num_actual_tokens >= 2) && ((h_kb & 15) == 0) && ((h_vb & 15) == 0) &&
+        dedup_ht_pos.has_value() && dedup_ht_pos->defined() && dedup_ht_pos->is_cuda() &&
+        dedup_ht_keys.has_value() && dedup_ht_keys->defined() && dedup_ht_keys->is_cuda() &&
+        dedup_ht_vals.has_value() && dedup_ht_vals->defined() && dedup_ht_vals->is_cuda() &&
+        dedup_uniq_idx.has_value() && dedup_uniq_idx->defined() && dedup_uniq_idx->is_cuda() &&
+        dedup_uniq_cnt.has_value() && dedup_uniq_cnt->defined() && dedup_uniq_cnt->is_cuda() &&
+        dedup_gpu_cache.has_value() && dedup_gpu_cache->defined() && dedup_gpu_cache->is_cuda();
+
+    int* d_ht_pos = nullptr;
+    int* d_ht_keys = nullptr;
+    int* d_ht_vals = nullptr;
+    int* d_uniq_idx = nullptr;
+    int* d_uniq_cnt = nullptr;
+    uint8_t* d_gpu_cache = nullptr;
+    int ht_size = 0;
+    int max_unique = 0;
+    if (use_dedup) {
+      ht_size = (int)dedup_ht_keys->numel();
+      max_unique = (int)std::min<int64_t>(
+          dedup_uniq_idx->numel(), dedup_gpu_cache->numel() / cache_stride);
+      TORCH_CHECK(ht_size >= 256 && (ht_size & (ht_size - 1)) == 0 &&
+                      dedup_ht_vals->numel() >= ht_size && max_unique > 0 &&
+                      dedup_ht_pos->numel() >= num_actual_tokens * HKV_INK * refine_max_k,
+                  "attn_rel_ts_qjl2_dec_forward: invalid dedup workspace sizes");
+      d_ht_pos = dedup_ht_pos->data_ptr<int>();
+      d_ht_keys = dedup_ht_keys->data_ptr<int>();
+      d_ht_vals = dedup_ht_vals->data_ptr<int>();
+      d_uniq_idx = dedup_uniq_idx->data_ptr<int>();
+      d_uniq_cnt = dedup_uniq_cnt->data_ptr<int>();
+      d_gpu_cache = dedup_gpu_cache->data_ptr<uint8_t>();
+
+      k_ink_ts_refine_dedup_insert<<<(unsigned)(num_actual_tokens * HKV_INK), 128, 0, st>>>(
+          reinterpret_cast<const int4*>(ref_meta->data_ptr<int>()),
+          ref_cnt->data_ptr<int>(),
+          d_ht_pos, d_ht_keys, d_ht_vals, d_uniq_idx, d_uniq_cnt,
+          (int)refine_max_k, ht_size - 1, max_unique);
+
+      k_ink_ts_refine_prefetch_host<<<256u, 128u, 0, st>>>(
+          host_slab.data_ptr<uint8_t>(),
+          d_gpu_cache, d_uniq_idx, d_uniq_cnt,
+          h_kb, h_vb, refine_k, max_unique);
+    }
+
 #define LAUNCH_REFINE(KP, VP, RK)                                                       \
   k_ink_ts_host_refine_gather_apply<KP, VP, RK>                                         \
       <<<dim3(HKV_INK, (unsigned)num_actual_tokens), 96, 0, st>>>(                      \
@@ -3181,6 +3376,7 @@ void attn_rel_ts_qjl2_dec_forward(
           rel_p, cache_seqlens.data_ptr<int>(), cu_seqlens_q.data_ptr<int>(),           \
           reinterpret_cast<const int4*>(ref_meta->data_ptr<int>()),                     \
           ref_p->data_ptr<float>(), ref_cnt->data_ptr<int>(),                           \
+          d_gpu_cache, d_ht_pos, d_ht_vals,                                             \
           gate_p, sink_p, out_p,                                                        \
           B, E, E_pad, (int)refine_max_k,                                               \
           q.stride(0), q.stride(1), rel_logits.stride(0), rel_logits.stride(1),         \
@@ -3188,6 +3384,9 @@ void attn_rel_ts_qjl2_dec_forward(
           sl2, vsc_final, (uint32_t)seed_v, gate_al4)
     DISPATCH_HOST_UNIFIED((int)host_k_prec, (int)host_v_prec, refine_k, LAUNCH_REFINE);
 #undef LAUNCH_REFINE
+    if (use_dedup) {
+      k_ink_ts_refine_dedup_reset<<<64u, 128u, 0, st>>>(d_ht_keys, d_uniq_cnt, ht_size);
+    }
   }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "attn_rel_ts_qjl2_dec_forward: launch failed");
 }
@@ -3425,7 +3624,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("ref_meta") = c10::nullopt,
         pybind11::arg("ref_p") = c10::nullopt,
         pybind11::arg("ref_cnt") = c10::nullopt,
-        pybind11::arg("ref_stats") = c10::nullopt);
+        pybind11::arg("ref_stats") = c10::nullopt,
+        pybind11::arg("dedup_ht_pos") = c10::nullopt,
+        pybind11::arg("dedup_ht_keys") = c10::nullopt,
+        pybind11::arg("dedup_ht_vals") = c10::nullopt,
+        pybind11::arg("dedup_uniq_idx") = c10::nullopt,
+        pybind11::arg("dedup_uniq_cnt") = c10::nullopt,
+        pybind11::arg("dedup_gpu_cache") = c10::nullopt);
   m.def("attn_rel_ts_qjl2_pf_wmma_forward", &attn_rel_ts_qjl2_pf_wmma_forward,
         "Volta sm_70 TS-QJL2(K6V4) O(L)-staged on-the-fly WMMA prefill",
         pybind11::arg("q"), pybind11::arg("r"), pybind11::arg("rel_proj"),

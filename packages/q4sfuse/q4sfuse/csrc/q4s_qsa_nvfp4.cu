@@ -864,7 +864,7 @@ k_q4s_nvfp4_promote_blocks(
 // ============================================================================
 // 4. Native H=4 / H=8 Zero-Spill Split-KV NVFP4 Sparse/Dense Attention Kernel
 // ============================================================================
-template <int HQ, bool DENSE, bool HAS_MAP>
+template <int HQ, bool DENSE, bool HAS_MAP, bool SAVE_SCORES = false>
 __global__ void __launch_bounds__(128)
 k_q4s_nvfp4_attn(
     const __half* __restrict__ q_ptr,
@@ -905,7 +905,9 @@ k_q4s_nvfp4_attn(
     int64_t lse_s0,
     bool lse_base2,
     float* __restrict__ part_o,
-    float2* __restrict__ part_ml) {
+    float2* __restrict__ part_ml,
+    float* __restrict__ scores_buf,
+    int scores_w) {
   constexpr int NW = 4;
   __shared__ float sm_m[NW][HQ];
   __shared__ float sm_l[NW][HQ];
@@ -994,7 +996,25 @@ k_q4s_nvfp4_attn(
         const int64_t item = c0 + sub;
         const int64_t tok = DENSE ? item : static_cast<int64_t>(__ldg(row_idx + item));
         if constexpr (!DENSE) {
-          if (tok < 0 || tok > max_tok) continue;
+          if (tok < 0 || tok > max_tok) {
+            if constexpr (SAVE_SCORES) {
+              if (lane == 0 && item < scores_w) {
+                float* sd = scores_buf + (static_cast<int64_t>(m) * scores_w + item) * H_q_total + h0;
+                if constexpr (HQ == 4) {
+                  if ((H_q_total & 3) == 0 && (h0 & 3) == 0 && h0 + 4 <= H_q_total) {
+                    *reinterpret_cast<float4*>(sd) = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+                  } else {
+#pragma unroll
+                    for (int h = 0; h < HQ; h++) if (h0 + h < H_q_total) sd[h] = -INFINITY;
+                  }
+                } else {
+#pragma unroll
+                  for (int h = 0; h < HQ; h++) if (h0 + h < H_q_total) sd[h] = -INFINITY;
+                }
+              }
+            }
+            continue;
+          }
         }
         int lblk, off;
         if (blk_shift >= 0) {
@@ -1008,11 +1028,25 @@ k_q4s_nvfp4_attn(
         if (lblk != last_lblk) {
           if (lblk >= max_blocks) {
             last_lblk = -1;
+            if constexpr (SAVE_SCORES) {
+              if (lane == 0 && item < scores_w) {
+                float* sd = scores_buf + (static_cast<int64_t>(m) * scores_w + item) * H_q_total + h0;
+#pragma unroll
+                for (int h = 0; h < HQ; h++) if (h0 + h < H_q_total) sd[h] = -INFINITY;
+              }
+            }
             continue;
           }
           const int phys_blk = __ldg(req_bt + lblk);
           if (phys_blk < 0 || phys_blk >= num_phys_blocks) {
             last_lblk = -1;
+            if constexpr (SAVE_SCORES) {
+              if (lane == 0 && item < scores_w) {
+                float* sd = scores_buf + (static_cast<int64_t>(m) * scores_w + item) * H_q_total + h0;
+#pragma unroll
+                for (int h = 0; h < HQ; h++) if (h0 + h < H_q_total) sd[h] = -INFINITY;
+              }
+            }
             continue;
           }
           if constexpr (!HAS_MAP) {
@@ -1061,6 +1095,28 @@ k_q4s_nvfp4_attn(
             dot += __shfl_xor_sync(0xffffffffu, dot, sh);
           }
           score[h] = dot * k_mult;
+        }
+
+        if constexpr (SAVE_SCORES) {
+          if (lane == 0 && item < scores_w) {
+            float* sd = scores_buf + (static_cast<int64_t>(m) * scores_w + item) * H_q_total + h0;
+            if constexpr (HQ == 4) {
+              if ((H_q_total & 3) == 0 && (h0 & 3) == 0 && h0 + 4 <= H_q_total) {
+                *reinterpret_cast<float4*>(sd) = make_float4(score[0], score[1], score[2], score[3]);
+              } else {
+#pragma unroll
+                for (int h = 0; h < HQ; h++) if (h0 + h < H_q_total) sd[h] = score[h];
+              }
+            } else {
+              if ((H_q_total & 3) == 0 && (h0 & 3) == 0 && h0 + 8 <= H_q_total) {
+                *reinterpret_cast<float4*>(sd) = make_float4(score[0], score[1], score[2], score[3]);
+                *reinterpret_cast<float4*>(sd + 4) = make_float4(score[4], score[5], score[6], score[7]);
+              } else {
+#pragma unroll
+                for (int h = 0; h < HQ; h++) if (h0 + h < H_q_total) sd[h] = score[h];
+              }
+            }
+          }
         }
 
         float vf[8];
@@ -1750,6 +1806,157 @@ k_q4s_fp16v_sieve(
               atomicAdd(reinterpret_cast<unsigned long long*>(&ref_stats[1]), mass_u);
             }
           }
+        }
+      }
+    }
+  }
+}
+
+// Fast L2-resident score sieve: consumes Stage-A's exact base-2 log scores `[M, scores_w, H_q]`
+// directly from Volta's 6 MB L2 cache (1 thread/token = 256 tokens/CTA, zero NVFP4 K re-read,
+// zero Q*K recompute, block_table lookup ONLY for ~1.5% survivors!). 100% bit-exact vs k_q4s_fp16v_sieve.
+template <int HQ, bool DENSE, bool HAS_MAP>
+__global__ void __launch_bounds__(256)
+k_q4s_score_sieve(
+    const float* __restrict__ scores_buf,
+    int scores_w,
+    const int* __restrict__ indices,
+    int64_t idx_s0,
+    int W,
+    const int* __restrict__ block_table,
+    int64_t bt_s0,
+    int num_reqs,
+    int max_blocks,
+    const int* __restrict__ token_to_req,
+    const void* __restrict__ positions_ptr,
+    bool pos_is_i64,
+    const int* __restrict__ lengths,
+    const int* __restrict__ phys_to_gpu,
+    const float* __restrict__ lse_ptr,
+    int64_t lse_s0,
+    int4* __restrict__ ref_meta,
+    float* __restrict__ ref_p,
+    int* __restrict__ ref_cnt,
+    int64_t* __restrict__ ref_stats,
+    int block_size,
+    int blk_shift,
+    int blk_mask,
+    int num_phys_blocks,
+    int H_q_total,
+    int max_k,
+    float eps_thresh) {
+  const int m = blockIdx.x;
+  const int split_id = blockIdx.y;
+  const int num_splits = gridDim.y;
+  const int tid = threadIdx.x;
+
+  const int req = __ldg(token_to_req + m);
+  const int64_t pos = pos_is_i64
+      ? reinterpret_cast<const int64_t*>(positions_ptr)[m]
+      : static_cast<int64_t>(reinterpret_cast<const int32_t*>(positions_ptr)[m]);
+  if (req < 0 || req >= num_reqs || pos < 0) return;
+  const int64_t sl = static_cast<int64_t>(__ldg(lengths + req));
+  const int64_t max_tok = (sl - 1 < pos) ? (sl - 1) : pos;
+  if (max_tok < 0) return;
+
+  float lse_val[HQ];
+#pragma unroll
+  for (int h = 0; h < HQ; h++) {
+    lse_val[h] = (h < H_q_total) ? __ldg(lse_ptr + static_cast<int64_t>(m) * lse_s0 + h) : -INFINITY;
+  }
+
+  int64_t total_items = DENSE ? (max_tok + 1) : static_cast<int64_t>(W);
+  if (total_items > scores_w) total_items = scores_w;
+  const int64_t per_split = (total_items + num_splits - 1) / num_splits;
+  const int64_t range_start = static_cast<int64_t>(split_id) * per_split;
+  const int64_t range_end =
+      (range_start + per_split < total_items) ? (range_start + per_split) : total_items;
+
+  const float* row_scores = scores_buf + static_cast<int64_t>(m) * scores_w * H_q_total;
+  const int* req_bt = block_table + static_cast<int64_t>(req) * bt_s0;
+  const int* row_idx = DENSE ? nullptr : (indices + static_cast<int64_t>(m) * idx_s0);
+  const int hi_cap = max(1, max_k >> 1);
+  const int lo_cap = max_k - hi_cap;
+
+  for (int64_t item = range_start + tid; item < range_end; item += 256) {
+    const float* sp = row_scores + item * H_q_total;
+    float sc[HQ];
+    if constexpr (HQ == 4) {
+      if (H_q_total == 4) {
+        const uint4 raw = ldg16(sp);
+        sc[0] = __uint_as_float(raw.x);
+        sc[1] = __uint_as_float(raw.y);
+        sc[2] = __uint_as_float(raw.z);
+        sc[3] = __uint_as_float(raw.w);
+      } else {
+#pragma unroll
+        for (int h = 0; h < HQ; h++) sc[h] = (h < H_q_total) ? __ldg(sp + h) : -INFINITY;
+      }
+    } else {
+      if (H_q_total == 8) {
+        const uint4 r0 = ldg16(sp);
+        const uint4 r1 = ldg16(sp + 4);
+        sc[0] = __uint_as_float(r0.x); sc[1] = __uint_as_float(r0.y);
+        sc[2] = __uint_as_float(r0.z); sc[3] = __uint_as_float(r0.w);
+        sc[4] = __uint_as_float(r1.x); sc[5] = __uint_as_float(r1.y);
+        sc[6] = __uint_as_float(r1.z); sc[7] = __uint_as_float(r1.w);
+      } else {
+#pragma unroll
+        for (int h = 0; h < HQ; h++) sc[h] = (h < H_q_total) ? __ldg(sp + h) : -INFINITY;
+      }
+    }
+
+    float p_arr[HQ];
+    float p_max = 0.0f;
+    float p_sum = 0.0f;
+#pragma unroll
+    for (int h = 0; h < HQ; h++) {
+      const float prob = (h < H_q_total && isfinite(lse_val[h]) && isfinite(sc[h]))
+                             ? exp2f(sc[h] - lse_val[h])
+                             : 0.0f;
+      p_arr[h] = prob;
+      p_max = fmaxf(p_max, prob);
+      p_sum += prob;
+    }
+    if (p_max >= eps_thresh) {
+      const int64_t tok = DENSE ? item : static_cast<int64_t>(__ldg(row_idx + item));
+      if (tok < 0 || tok > max_tok) continue;
+      int lblk, off;
+      if (blk_shift >= 0) {
+        const uint32_t utok = static_cast<uint32_t>(tok);
+        lblk = static_cast<int>(utok >> blk_shift);
+        off = static_cast<int>(utok & static_cast<uint32_t>(blk_mask));
+      } else {
+        lblk = static_cast<int>(tok / block_size);
+        off = static_cast<int>(tok - static_cast<int64_t>(lblk) * block_size);
+      }
+      if (lblk >= max_blocks) continue;
+      const int phys_blk = __ldg(req_bt + lblk);
+      if (phys_blk < 0 || phys_blk >= num_phys_blocks) continue;
+      const int gblk = HAS_MAP ? __ldg(phys_to_gpu + phys_blk) : phys_blk;
+
+      int dst_idx = -1;
+      if (p_max >= 0.01f || lo_cap <= 0) {
+        const int hi_i = atomicAdd(&ref_cnt[2 * m + 0], 1);
+        if (hi_i < hi_cap) dst_idx = hi_i;
+      } else {
+        const int lo_i = atomicAdd(&ref_cnt[2 * m + 1], 1);
+        if (lo_i < lo_cap) dst_idx = hi_cap + lo_i;
+      }
+      if (dst_idx >= 0) {
+        ref_meta[static_cast<int64_t>(m) * max_k + dst_idx] =
+            make_int4(phys_blk, off, gblk, static_cast<int>(tok));
+        float* rp = ref_p + (static_cast<int64_t>(m) * max_k + dst_idx) * H_q_total;
+#pragma unroll
+        for (int h = 0; h < HQ; h++) {
+          if (h < H_q_total) rp[h] = p_arr[h];
+        }
+        if (ref_stats != nullptr) {
+          atomicAdd(reinterpret_cast<unsigned long long*>(&ref_stats[0]), 1ULL);
+          const unsigned long long mass_u = static_cast<unsigned long long>(
+              llroundf(fminf(p_sum, static_cast<float>(H_q_total)) *
+                       (1000000.0f / static_cast<float>(H_q_total))));
+          atomicAdd(reinterpret_cast<unsigned long long*>(&ref_stats[1]), mass_u);
         }
       }
     }
@@ -2645,7 +2852,8 @@ void q4s_nvfp4_qsa_attn(
     c10::optional<torch::Tensor> part_ml_ws = c10::nullopt,
     c10::optional<torch::Tensor> phys_to_gpu = c10::nullopt,
     c10::optional<torch::Tensor> host_nvfp4 = c10::nullopt,
-    c10::optional<torch::Tensor> host_gscale = c10::nullopt) {
+    c10::optional<torch::Tensor> host_gscale = c10::nullopt,
+    c10::optional<torch::Tensor> scores_out = c10::nullopt) {
   TORCH_CHECK(q_fp16.is_cuda() && q_fp16.dtype() == torch::kHalf && q_fp16.dim() == 3 &&
                   q_fp16.size(2) == HD && q_fp16.stride(2) == 1,
               "q4s_nvfp4_qsa_attn: q_fp16 must be CUDA [M, H_q, 256] fp16 with stride(2)==1");
@@ -2772,8 +2980,20 @@ void q4s_nvfp4_qsa_attn(
   const int blk_shift = pow2_shift_or_neg1(block_size);
   const int blk_mask = block_size - 1;
 
-#define LAUNCH_ATTN(HQ_T, DENSE_T, HMAP_T)                                                    \
-  k_q4s_nvfp4_attn<HQ_T, DENSE_T, HMAP_T><<<grid, 128, 0, st>>>(                              \
+  float* scores_ptr = nullptr;
+  int scores_w = 0;
+  if (scores_out.has_value() && scores_out->defined() && scores_out->numel() > 0) {
+    TORCH_CHECK(scores_out->is_cuda() && scores_out->is_contiguous() &&
+                    scores_out->dtype() == torch::kFloat && scores_out->dim() == 3 &&
+                    scores_out->size(0) >= M && scores_out->size(2) == H_q,
+                "q4s_nvfp4_qsa_attn: scores_out must be contiguous CUDA [>=M, W_cap, H_q] float32");
+    scores_ptr = scores_out->data_ptr<float>();
+    scores_w = static_cast<int>(scores_out->size(1));
+  }
+  const bool save_scores = (scores_ptr != nullptr);
+
+#define LAUNCH_ATTN(HQ_T, DENSE_T, HMAP_T, SAVES_T)                                           \
+  k_q4s_nvfp4_attn<HQ_T, DENSE_T, HMAP_T, SAVES_T><<<grid, 128, 0, st>>>(                     \
       q_p, q_fp16.stride(0), q_fp16.stride(1),                                                \
       idx_ptr, idx_s0, W,                                                                     \
       block_table.data_ptr<int>(), block_table.stride(0), num_reqs, max_blocks,               \
@@ -2784,18 +3004,27 @@ void q4s_nvfp4_qsa_attn(
       map_ptr, h_nvfp4_ptr, h_gscale_ptr,                                                     \
       block_size, blk_shift, blk_mask, num_phys_blocks, H_q, static_cast<float>(scale_f32),   \
       out.data_ptr(), out.stride(0), out.stride(1), out_is_fp32,                              \
-      gate_ptr, gate_s0, gate_s1, lse_ptr, lse_s0, lse_base2, po_ptr, pml_ptr)
+      gate_ptr, gate_s0, gate_s1, lse_ptr, lse_s0, lse_base2, po_ptr, pml_ptr,                \
+      scores_ptr, scores_w)
 
-  const int key = (use_h8 ? 4 : 0) | (dense_short_context ? 2 : 0) | (has_map ? 1 : 0);
+  const int key = (use_h8 ? 8 : 0) | (dense_short_context ? 4 : 0) | (has_map ? 2 : 0) | (save_scores ? 1 : 0);
   switch (key) {
-    case 0:  LAUNCH_ATTN(4, false, false); break;
-    case 1:  LAUNCH_ATTN(4, false, true);  break;
-    case 2:  LAUNCH_ATTN(4, true,  false); break;
-    case 3:  LAUNCH_ATTN(4, true,  true);  break;
-    case 4:  LAUNCH_ATTN(8, false, false); break;
-    case 5:  LAUNCH_ATTN(8, false, true);  break;
-    case 6:  LAUNCH_ATTN(8, true,  false); break;
-    default: LAUNCH_ATTN(8, true,  true);  break;
+    case 0:  LAUNCH_ATTN(4, false, false, false); break;
+    case 1:  LAUNCH_ATTN(4, false, false, true);  break;
+    case 2:  LAUNCH_ATTN(4, false, true,  false); break;
+    case 3:  LAUNCH_ATTN(4, false, true,  true);  break;
+    case 4:  LAUNCH_ATTN(4, true,  false, false); break;
+    case 5:  LAUNCH_ATTN(4, true,  false, true);  break;
+    case 6:  LAUNCH_ATTN(4, true,  true,  false); break;
+    case 7:  LAUNCH_ATTN(4, true,  true,  true);  break;
+    case 8:  LAUNCH_ATTN(8, false, false, false); break;
+    case 9:  LAUNCH_ATTN(8, false, false, true);  break;
+    case 10: LAUNCH_ATTN(8, false, true,  false); break;
+    case 11: LAUNCH_ATTN(8, false, true,  true);  break;
+    case 12: LAUNCH_ATTN(8, true,  false, false); break;
+    case 13: LAUNCH_ATTN(8, true,  false, true);  break;
+    case 14: LAUNCH_ATTN(8, true,  true,  false); break;
+    default: LAUNCH_ATTN(8, true,  true,  true);  break;
   }
 #undef LAUNCH_ATTN
 
@@ -3042,7 +3271,8 @@ void q4s_nvfp4_host_refine(
     c10::optional<torch::Tensor> dedup_ht_vals = c10::nullopt,
     c10::optional<torch::Tensor> dedup_uniq_idx = c10::nullopt,
     c10::optional<torch::Tensor> dedup_uniq_cnt = c10::nullopt,
-    c10::optional<torch::Tensor> dedup_gpu_cache = c10::nullopt) {
+    c10::optional<torch::Tensor> dedup_gpu_cache = c10::nullopt,
+    c10::optional<torch::Tensor> precomp_scores = c10::nullopt) {
   TORCH_CHECK(q_fp16.is_cuda() && q_fp16.dtype() == torch::kHalf && q_fp16.dim() == 3 &&
                   q_fp16.size(2) == HD && q_fp16.stride(2) == 1,
               "q4s_nvfp4_host_refine: q_fp16 must be CUDA [M, H_q, 256] fp16");
@@ -3142,6 +3372,43 @@ void q4s_nvfp4_host_refine(
   const int blk_mask = block_size - 1;
   const dim3 sgrid(static_cast<unsigned>(M), static_cast<unsigned>(S_ref));
 
+  const bool use_score_sieve =
+      precomp_scores.has_value() && precomp_scores->defined() && precomp_scores->is_cuda() &&
+      precomp_scores->is_contiguous() && precomp_scores->dtype() == torch::kFloat &&
+      precomp_scores->dim() == 3 && precomp_scores->size(0) >= M && precomp_scores->size(2) == H_q &&
+      (dense_short_context || precomp_scores->size(1) >= W);
+
+  const int skey = (use_h8 ? 4 : 0) | (dense_short_context ? 2 : 0) | (has_map ? 1 : 0);
+  if (use_score_sieve) {
+    const int scores_w = static_cast<int>(precomp_scores->size(1));
+    const int s_fast = (M >= 32) ? 1 : ((M >= 16) ? 2 : 4);
+    const dim3 fgrid(static_cast<unsigned>(M), static_cast<unsigned>(s_fast));
+
+#define LAUNCH_SCORE_SIEVE(HQ_T, DENSE_T, HMAP_T)                                             \
+  k_q4s_score_sieve<HQ_T, DENSE_T, HMAP_T><<<fgrid, 256, 0, st>>>(                            \
+      precomp_scores->data_ptr<float>(), scores_w,                                            \
+      idx_ptr, idx_s0, W,                                                                     \
+      block_table.data_ptr<int>(), block_table.stride(0), num_reqs, max_blocks,               \
+      token_to_req.data_ptr<int>(), positions.data_ptr(), pos_i64,                            \
+      lengths.data_ptr<int>(), map_ptr,                                                       \
+      lse_fp32.data_ptr<float>(), lse_fp32.stride(0),                                         \
+      reinterpret_cast<int4*>(ref_meta.data_ptr<int>()),                                      \
+      ref_p.data_ptr<float>(), ref_cnt.data_ptr<int>(), stats_ptr,                            \
+      block_size, blk_shift, blk_mask, num_phys_blocks, H_q, max_k,                           \
+      static_cast<float>(eps_thresh))
+
+    switch (skey) {
+      case 0:  LAUNCH_SCORE_SIEVE(4, false, false); break;
+      case 1:  LAUNCH_SCORE_SIEVE(4, false, true);  break;
+      case 2:  LAUNCH_SCORE_SIEVE(4, true,  false); break;
+      case 3:  LAUNCH_SCORE_SIEVE(4, true,  true);  break;
+      case 4:  LAUNCH_SCORE_SIEVE(8, false, false); break;
+      case 5:  LAUNCH_SCORE_SIEVE(8, false, true);  break;
+      case 6:  LAUNCH_SCORE_SIEVE(8, true,  false); break;
+      default: LAUNCH_SCORE_SIEVE(8, true,  true);  break;
+    }
+#undef LAUNCH_SCORE_SIEVE
+  } else {
 #define LAUNCH_SIEVE(HQ_T, DENSE_T, HMAP_T)                                                   \
   k_q4s_fp16v_sieve<HQ_T, DENSE_T, HMAP_T><<<sgrid, 128, 0, st>>>(                            \
       q_p, q_fp16.stride(0), q_fp16.stride(1),                                                \
@@ -3158,18 +3425,18 @@ void q4s_nvfp4_host_refine(
       block_size, blk_shift, blk_mask, num_phys_blocks, H_q, max_k,                           \
       static_cast<float>(scale_f32), static_cast<float>(eps_thresh))
 
-  const int skey = (use_h8 ? 4 : 0) | (dense_short_context ? 2 : 0) | (has_map ? 1 : 0);
-  switch (skey) {
-    case 0:  LAUNCH_SIEVE(4, false, false); break;
-    case 1:  LAUNCH_SIEVE(4, false, true);  break;
-    case 2:  LAUNCH_SIEVE(4, true,  false); break;
-    case 3:  LAUNCH_SIEVE(4, true,  true);  break;
-    case 4:  LAUNCH_SIEVE(8, false, false); break;
-    case 5:  LAUNCH_SIEVE(8, false, true);  break;
-    case 6:  LAUNCH_SIEVE(8, true,  false); break;
-    default: LAUNCH_SIEVE(8, true,  true);  break;
-  }
+    switch (skey) {
+      case 0:  LAUNCH_SIEVE(4, false, false); break;
+      case 1:  LAUNCH_SIEVE(4, false, true);  break;
+      case 2:  LAUNCH_SIEVE(4, true,  false); break;
+      case 3:  LAUNCH_SIEVE(4, true,  true);  break;
+      case 4:  LAUNCH_SIEVE(8, false, false); break;
+      case 5:  LAUNCH_SIEVE(8, false, true);  break;
+      case 6:  LAUNCH_SIEVE(8, true,  false); break;
+      default: LAUNCH_SIEVE(8, true,  true);  break;
+    }
 #undef LAUNCH_SIEVE
+  }
 
   const bool use_dedup =
       (M >= 2) && ((slot_bytes_rt & 15) == 0) &&
@@ -3354,7 +3621,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       pybind11::arg("part_ml_ws") = c10::nullopt,
       pybind11::arg("phys_to_gpu") = c10::nullopt,
       pybind11::arg("host_nvfp4") = c10::nullopt,
-      pybind11::arg("host_gscale") = c10::nullopt);
+      pybind11::arg("host_gscale") = c10::nullopt,
+      pybind11::arg("scores_out") = c10::nullopt);
   m.def(
       "q4s_nvfp4_gather_kv_fp16",
       &q4s_nvfp4_gather_kv_fp16,
@@ -3438,5 +3706,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       pybind11::arg("dedup_ht_vals") = c10::nullopt,
       pybind11::arg("dedup_uniq_idx") = c10::nullopt,
       pybind11::arg("dedup_uniq_cnt") = c10::nullopt,
-      pybind11::arg("dedup_gpu_cache") = c10::nullopt);
+      pybind11::arg("dedup_gpu_cache") = c10::nullopt,
+      pybind11::arg("precomp_scores") = c10::nullopt);
 }

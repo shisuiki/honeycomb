@@ -530,12 +530,44 @@ class Q27DFly2Speculator(BaseSpeculator):
         self._emb_vsize = 0
         self._emb_vstart = 0
         self._kv_ready = False
+        self._sparse_target_enabled = (os.environ.get("Q27_SPARSE_TARGET", "1") or "1").strip() != "0"
 
     def set_req_states(self, req_states) -> None:
         self.req_states = req_states
 
     def next_num_draft_tokens(self) -> int:
         return self._last_k
+
+    def try_sample_target(
+        self,
+        model: nn.Module,
+        rejection_sampler: Any,
+        hidden_states: torch.Tensor,
+        input_batch: Any,
+        grammar_output: Any,
+        *,
+        allow_graph: bool = True,
+    ):
+        """Compact top-k non-greedy target sampling for argmax DFly2 drafts (exact, saves ~1.5-2 ms/step)."""
+        if (
+            self.draft_logits is not None
+            or not self._sparse_target_enabled
+            or rejection_sampler is None
+        ):
+            return None
+        try:
+            from vllm.v1.worker.gpu.spec_decode import sm70_sparse_target as _st
+        except Exception:
+            return None
+        return _st.maybe_sample_sparse_target(
+            self,
+            model,
+            rejection_sampler,
+            hidden_states,
+            input_batch,
+            grammar_output,
+            allow_graph=allow_graph,
+        )
 
     def load_model(self, target_model: nn.Module) -> None:
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size, get_tp_group
@@ -551,6 +583,12 @@ class Q27DFly2Speculator(BaseSpeculator):
         dfly2_ext()
         from . import tail as _tail
         _tail.ext()
+        if self._sparse_target_enabled and self.draft_logits is None:
+            try:
+                from vllm.v1.worker.gpu.spec_decode import sm70_sparse_target as _st
+                _st.maybe_warmup_sparse_target(self)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("q27fuse.dfly2: sparse target warmup skipped (%s)", exc)
 
         # Load quantized DFly2-KV weights
         self.model = Q27DFly2DraftModel(ckpt_path(), self.device, self.tp_rank, self.tp_size)

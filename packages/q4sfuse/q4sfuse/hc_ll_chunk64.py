@@ -271,11 +271,17 @@ def _install_hc_ll_chunk64() -> bool:
             )
         return res_out
 
-    def _chunked_can_defer_ll_allreduce(rows: int) -> bool:
+    def _chunked_can_defer_ll_allreduce(rows: int, batch_m: int | None = None) -> bool:
         if rows <= _CHUNK_ROWS:
-            return orig_can_defer(rows)
+            if batch_m is None:
+                return orig_can_defer(rows)
+            try:
+                return orig_can_defer(rows, batch_m)
+            except TypeError:
+                return orig_can_defer(rows)
+        min_m = int(_hcx_mod.HCX_BATCH_M if batch_m is None else batch_m)
         return (
-            _hcx_mod.HCX_BATCH_M < rows <= max_m
+            min_m < rows <= max_m
             and not _hcx_mod.hc_prefill_sequence_parallel_active()
             and _hcx_mod.get_ll_allreduce_comm() is not None
         )
@@ -380,6 +386,10 @@ def _install_partial_prefix_fix() -> bool:
                     return True
             return False
 
+        def _safe_touch(self: Any, key: Any) -> None:
+            if key in self.entries:
+                self.entries.move_to_end(key)
+
         def _safe_evict_one(self: Any, protected: Any = None) -> bool:
             if not self.entries:
                 return False
@@ -387,6 +397,24 @@ def _install_partial_prefix_fix() -> bool:
             if kcm is None or getattr(self, "_q4s_clearing", False):
                 return orig_evict_one(self, protected=protected)
             cur_step = int(getattr(kcm, "_step", 0))
+
+            # Merge 1Cat-vLLM v1.6.1 (#1771) 50% hit-retention bound with our async CoW
+            # 3-step in-flight protection + 16-step cold grace window:
+            # Turn-end entries are hit once by the next turn and never again. If hit entries
+            # occupy > 50% of max_blocks, evict the oldest mature hit entry first so fresh
+            # unhit turn snapshots survive until their next turn arrives!
+            hit_blocks = sum(e.num_blocks for e in self.entries.values() if e.hit_count)
+            hit_first = 2 * hit_blocks > self.max_blocks
+
+            if hit_first:
+                # Tier 0 (hit_first): mature hit LRU entries (past 3-step async copy window).
+                for key, entry in self.entries.items():
+                    if entry is protected or entry.hit_count == 0:
+                        continue
+                    created = getattr(entry, "_q4s_created_step", None)
+                    if created is not None and (cur_step - int(created)) >= _PARTIAL_INFLIGHT_STEPS:
+                        self._remove(key)
+                        return True
 
             # Tier 1: mature unhit LRU entries (past grace window, safe to free immediately).
             for key, entry in self.entries.items():
@@ -397,7 +425,7 @@ def _install_partial_prefix_fix() -> bool:
                     self._remove(key)
                     return True
 
-            # Tier 2: mature hit LRU entries (past 3-step async copy window, safe to free immediately).
+            # Tier 2: mature hit/any LRU entries (past 3-step async copy window, safe to free immediately).
             for key, entry in self.entries.items():
                 if entry is protected:
                     continue
@@ -421,6 +449,8 @@ def _install_partial_prefix_fix() -> bool:
             finally:
                 self._q4s_clearing = False
 
+        if not hasattr(PPC, "touch"):
+            PPC.touch = _safe_touch  # type: ignore[method-assign]
         PPC.insert = _safe_insert  # type: ignore[method-assign]
         PPC._remove = _safe_remove  # type: ignore[method-assign]
         PPC.has_cold_evictable = _safe_has_cold_evictable  # type: ignore[method-assign]
@@ -508,9 +538,41 @@ def _install_partial_prefix_fix() -> bool:
         KCM.take_block_copies_with_groups = _safe_take_block_copies_with_groups  # type: ignore[method-assign]
     if tuning_fix:
         KCM.partial_prefix_stops = _wrapped_partial_prefix_stops  # type: ignore[method-assign]
+        # Backport 1Cat-vLLM v1.6.1 (#1771) _touch_passed_partial_entries on v1.6.0
+        # so shared system-prompt boundaries don't age out while multi-turn sessions run.
+        if not hasattr(KCM, "_touch_passed_partial_entries") and hasattr(KCM, "get_computed_blocks"):
+            orig_get_computed = KCM.get_computed_blocks
+
+            def _touch_passed_partial_entries(self: Any, request: Any, hit_length: int) -> None:
+                cache = self.partial_cache
+                if cache is None or not cache.entries or not hit_length:
+                    return
+                hashed = len(request.block_hashes) * self.hash_block_size
+                for b in request.prefix_cache_boundaries:
+                    if (
+                        b <= hit_length
+                        and b % self.partial_block_size
+                        and b // self.partial_block_size * self.partial_block_size <= hashed
+                    ):
+                        cache.touch(self._partial_key(request, b))
+                if request.partial_prefix_entry is not None:
+                    cache.touch(request.partial_prefix_entry.key)
+
+            def _wrapped_get_computed_blocks(self: Any, request: Any):
+                res = orig_get_computed(self, request)
+                try:
+                    num_computed = int(res[1])
+                    if num_computed > 0:
+                        self._touch_passed_partial_entries(request, num_computed)
+                except Exception:
+                    pass
+                return res
+
+            KCM._touch_passed_partial_entries = _touch_passed_partial_entries  # type: ignore[method-assign]
+            KCM.get_computed_blocks = _wrapped_get_computed_blocks  # type: ignore[method-assign]
     KCM._q4s_partial_prefix_patched = True
     log.info(
-        "q4sfuse.hc_ll_chunk64: enabled PartialPrefixCache fixes (cow_deferred_release=%s[inflight=%d,grace=%d], short_turn_40pct=%s)",
+        "q4sfuse.hc_ll_chunk64: enabled PartialPrefixCache fixes (cow_deferred_release=%s[inflight=%d,grace=%d,50pct_hit_cap], short_turn_40pct=%s)",
         cow_fix,
         _PARTIAL_INFLIGHT_STEPS,
         _PARTIAL_COLD_GRACE_STEPS,
@@ -519,11 +581,101 @@ def _install_partial_prefix_fix() -> bool:
     return True
 
 
+def _install_volta_cuda128_cond_graph_bypass() -> bool:
+    """Backport 1Cat-vLLM v1.6.1 (f79b538c7d) Volta CUDA >= 12.8 conditional-graph stall bypass
+    into v1.6.0's `sm70_sparse_target` (automatic no-op on v1.6.1 where already merged).
+    """
+    try:
+        from vllm.v1.worker.gpu.spec_decode import sm70_sparse_target as _st
+    except Exception:
+        return False
+    if hasattr(_st, "_volta_cuda128_conditional_graph_stall") or getattr(_st, "_hc_cu128_patched", False):
+        return False
+
+    cuda_ver = getattr(torch.version, "cuda", None) or ""
+    parts = cuda_ver.split(".")
+    is_cu128_plus = False
+    try:
+        is_cu128_plus = len(parts) >= 2 and (int(parts[0]), int(parts[1])) >= (12, 8)
+    except ValueError:
+        is_cu128_plus = False
+    if not is_cu128_plus:
+        return False
+
+    orig_try_graph = getattr(_st, "try_graph_greedy_draft_rejection", None)
+    orig_capture = getattr(_st, "maybe_capture_sparse_target_graphs", None)
+
+    def _is_sm70(dev: torch.device) -> bool:
+        return dev.type == "cuda" and torch.cuda.get_device_capability(dev) == (7, 0)
+
+    if orig_try_graph is not None:
+        def _guarded_try_graph(model: Any, rejection: Any, hidden: torch.Tensor, *args: Any, **kwargs: Any):
+            if _is_sm70(hidden.device):
+                return None
+            return orig_try_graph(model, rejection, hidden, *args, **kwargs)
+        _st.try_graph_greedy_draft_rejection = _guarded_try_graph  # type: ignore[assignment]
+
+    if orig_capture is not None:
+        def _guarded_capture(speculator: Any, *args: Any, **kwargs: Any):
+            if _is_sm70(speculator.device):
+                return None
+            return orig_capture(speculator, *args, **kwargs)
+        _st.maybe_capture_sparse_target_graphs = _guarded_capture  # type: ignore[assignment]
+
+    _st._hc_cu128_patched = True  # type: ignore[attr-defined]
+    log.info("q4sfuse.hc_ll_chunk64: backported Volta CUDA >= 12.8 conditional-graph stall bypass (-2ms/round)")
+    return True
+
+
+def _install_compact_topk_chunk64() -> bool:
+    """Chunk `sm70_compact_topk.compact_half_topk` across 64-row slices when `M > 64`.
+
+    Upstream `compact_half_topk` caps at `1 <= rows <= 64`, causing `B = 9..16` verifier
+    batches (`M = 65..128`) to fall back to FP32-cast `torch.topk` (~1.4 ms vs ~0.25 ms).
+    """
+    try:
+        from vllm.model_executor.layers import sm70_compact_topk as _ct
+    except Exception:
+        return False
+    orig = getattr(_ct, "compact_half_topk", None)
+    if orig is None or getattr(orig, "_hc_chunk64_wrapped", False):
+        return False
+
+    def _chunked_compact_half_topk(logits: torch.Tensor):
+        if logits.ndim == 2 and logits.shape[0] <= 64:
+            return orig(logits)
+        if (
+            not logits.is_cuda
+            or logits.dtype != torch.float16
+            or logits.ndim != 2
+            or logits.shape[0] <= 0
+            or logits.stride(1) != 1
+        ):
+            return None
+        rows = int(logits.shape[0])
+        vals = torch.empty((rows, 64), dtype=torch.float32, device=logits.device)
+        ids = torch.empty((rows, 64), dtype=torch.int64, device=logits.device)
+        for s in range(0, rows, 64):
+            e = min(s + 64, rows)
+            res = orig(logits[s:e])
+            if res is None:
+                return None
+            vals[s:e].copy_(res[0])
+            ids[s:e].copy_(res[1])
+        return vals, ids
+
+    _chunked_compact_half_topk._hc_chunk64_wrapped = True  # type: ignore[attr-defined]
+    _ct.compact_half_topk = _chunked_compact_half_topk  # type: ignore[assignment]
+    return True
+
+
 def install() -> None:
-    """Install chunked-64 HC LL collectives and PartialPrefixCache multi-agent fixes (idempotent)."""
+    """Install chunked-64 HC LL collectives, compact_half_topk chunk64, PartialPrefixCache fixes, and Volta CUDA 12.8+ guard (idempotent)."""
     global _INSTALLED
     if _INSTALLED:
         return
     _INSTALLED = True
     _install_hc_ll_chunk64()
     _install_partial_prefix_fix()
+    _install_volta_cuda128_cond_graph_bypass()
+    _install_compact_topk_chunk64()
