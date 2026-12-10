@@ -39,7 +39,7 @@ jobs:
       matrix:
         scope: [standalone, q4sfuse, q27fuse, inkling-v100]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Python & build dependencies
         run: |
