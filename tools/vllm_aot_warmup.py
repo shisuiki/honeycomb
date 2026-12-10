@@ -22,7 +22,6 @@ import asyncio
 import base64
 import json
 import struct
-import sys
 import time
 import urllib.error
 import urllib.request

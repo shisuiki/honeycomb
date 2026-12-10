@@ -97,7 +97,7 @@ def _find_nvcc() -> str:
     raise FileNotFoundError("nvcc not found in PATH or /usr/local/cuda*/bin")
 
 
-def _torch_include_flags() -> list[str]:
+def _torch_include_flags() -> tuple[list[str], str]:
     import sysconfig
     import torch
     from torch.utils.cpp_extension import include_paths
@@ -110,12 +110,18 @@ def _torch_include_flags() -> list[str]:
     py_inc = sysconfig.get_path("include")
     if py_inc:
         flags.append(f"-I{py_inc}")
-    # Match PyTorch C++17 ABI macros
+    # Match PyTorch C++ ABI & standard macros (PyTorch 2.10+ requires C++20)
     abi = 1 if torch._C._GLIBCXX_USE_CXX11_ABI else 0
     flags.append(f"-D_GLIBCXX_USE_CXX11_ABI={abi}")
     flags.append("-DTORCH_EXTENSION_NAME=hc_ci_check")
     flags.append("-DTORCH_API_INCLUDE_EXTENSION_H")
-    return flags
+    std_flag = "-std=c++17"
+    for p in inc_paths:
+        aten_h = Path(p) / "ATen" / "ATen.h"
+        if aten_h.is_file() and "C++20" in aten_h.read_text(errors="replace"):
+            std_flag = "-std=c++20"
+            break
+    return flags, std_flag
 
 
 def _compile_cu(
@@ -123,12 +129,13 @@ def _compile_cu(
     cu_path: Path,
     out_dir: Path,
     extra_flags: list[str],
+    std_flag: str = "-std=c++17",
 ) -> tuple[Path, int, list[KernelReport], str]:
     obj_path = out_dir / f"{cu_path.stem}.o"
     cmd = [
         nvcc,
         "-O3",
-        "-std=c++17",
+        std_flag,
         "--use_fast_math",
         "-gencode=arch=compute_70,code=sm_70",
         "-Xptxas=-v",
@@ -215,11 +222,12 @@ def main() -> None:
         if "standalone" in scopes:
             _check_idle_governor_c(out_dir)
 
-        cu_jobs: list[tuple[Path, list[str]]] = []
+        cu_jobs: list[tuple[Path, list[str], str]] = []
         torch_flags: list[str] | None = None
+        torch_std = "-std=c++17"
 
         if "standalone" in scopes:
-            cu_jobs.append((REPO_ROOT / "tests/benchmarks/micro/v100_sm_split/bench_v100_sm_split.cu", []))
+            cu_jobs.append((REPO_ROOT / "tests/benchmarks/micro/v100_sm_split/bench_v100_sm_split.cu", [], "-std=c++17"))
 
         pkg_map = {
             "q4sfuse": REPO_ROOT / "packages/q4sfuse/q4sfuse/csrc",
@@ -229,13 +237,13 @@ def main() -> None:
         for s in scopes:
             if s in pkg_map:
                 if torch_flags is None:
-                    torch_flags = _torch_include_flags()
+                    torch_flags, torch_std = _torch_include_flags()
                 for cu in sorted(pkg_map[s].glob("*.cu")):
-                    cu_jobs.append((cu, torch_flags))
+                    cu_jobs.append((cu, torch_flags, torch_std))
 
-        print(f"Compiling {len(cu_jobs)} Volta sm_70 .cu file(s) with jobs={args.jobs}...")
+        print(f"Compiling {len(cu_jobs)} Volta sm_70 .cu file(s) with jobs={args.jobs} ({torch_std})...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            futs = [pool.submit(_compile_cu, nvcc, cu, out_dir, fl) for cu, fl in cu_jobs]
+            futs = [pool.submit(_compile_cu, nvcc, cu, out_dir, fl, std) for cu, fl, std in cu_jobs]
             for fut in concurrent.futures.as_completed(futs):
                 cu_path, rc, reports, log = fut.result()
                 rel = cu_path.relative_to(REPO_ROOT)

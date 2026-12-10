@@ -30,8 +30,14 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from safetensors import safe_open
-from transformers import AutoTokenizer
+try:
+    from safetensors import safe_open
+except ImportError:
+    safe_open = None  # type: ignore[assignment]
+try:
+    from transformers import AutoTokenizer
+except ImportError:
+    AutoTokenizer = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
