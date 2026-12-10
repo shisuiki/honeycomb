@@ -61,7 +61,7 @@ Prebuilt LFS artifacts live under [`weights/inkling2-mini/`](../weights/inkling2
 
 Tools under [`packages/inkling-v100/tools/`](../packages/inkling-v100/tools/):
 - `quantize_dense_fp8.py --model-dir <ckpt> --out-dir <dir> --mode absmax` — optional offline generator for `INKLING_FP8_DENSE_PATH` (`auto` mode quantizes attention projections online at load without an external file).
-- `serve_inkling.sh` / `bench_inkling.py` — launch and benchmark helpers (`DFLY2_DIR=...`).
+- `serve_inkling.sh` — serving launch helper (`DFLY2_DIR=...`); benchmark & oracle scripts (`bench_inkling.py`, `eval_fp8_oracle.py`, `eval_lossy_oracle.py`) live under [`tests/benchmarks/suites/`](../tests/benchmarks/suites/).
 
 | Env Var | Default | Description |
 |---|---|---|

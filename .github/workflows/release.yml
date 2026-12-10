@@ -1,0 +1,64 @@
+name: Release Packages
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run build label (does not create a GitHub Release unless triggered by a tag)"
+        required: false
+        default: "dry-run"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Wheels & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build & test dependencies
+        run: |
+          python -m pip install --upgrade pip build wheel pytest numpy aiohttp
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Build all Honeycomb packages
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for pkg in honeycomb-kv inkling-v100 q27fuse q4sfuse; do
+            python -m build --outdir dist "packages/${pkg}"
+          done
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Smoke-test built wheels in isolated environment
+        run: |
+          python -m pip install --no-deps dist/*.whl
+          pytest -v tests/unit tests/traces
+
+      - name: Upload release distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: honeycomb-dist-${{ github.ref_name }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

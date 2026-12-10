@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-syntax:
+    name: Lint, Syntax & C/Shell Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff & shellcheck
+        run: |
+          python -m pip install --upgrade pip ruff
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck gcc
+
+      - name: Ruff fatal syntax & undefined-name check (entire repo)
+        run: ruff check packages tools tests
+
+      - name: Ruff strict lint on CPU packages, ops tools & CI tests
+        run: |
+          ruff check --select E9,F,B \
+            packages/honeycomb-kv \
+            tools/vllm_aot_warmup.py \
+            tools/dp2_prefix_router.py \
+            tests/conftest.py \
+            tests/unit/test_packages_cpu.py \
+            tests/unit/test_vllm_aot_warmup_cpu.py \
+            tests/unit/test_dp2_router_cpu.py \
+            tests/unit/test_flash_ring_cpu.py \
+            tests/traces/test_traces.py \
+            tests/ci/check_sm70_compile.py
+
+      - name: Bytecode-compile all Python sources
+        run: python -m compileall -q packages tools tests
+
+      - name: Validate all shell scripts (bash -n & shellcheck error-level)
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' sh; do
+            bash -n "$sh"
+            shellcheck -S error "$sh"
+            echo "OK: $sh"
+          done < <(find packages tools tests -name '*.sh' -print0 | sort -z)
+
+      - name: Compile-check C idle governor (gcc -Wall -Wextra with NVML stub)
+        run: |
+          python - <<'PY'
+          import tempfile
+          from pathlib import Path
+          from tests.ci.check_sm70_compile import _check_idle_governor_c
+
+          with tempfile.TemporaryDirectory() as td:
+              _check_idle_governor_c(Path(td))
+          PY
+
+  package-build:
+    name: Build & Verify Package Wheels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tooling
+        run: python -m pip install --upgrade pip build wheel
+
+      - name: Build wheels and sdists for all Honeycomb packages
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for pkg in honeycomb-kv inkling-v100 q27fuse q4sfuse; do
+            echo "=== Building packages/${pkg} ==="
+            python -m build --outdir dist "packages/${pkg}"
+          done
+          ls -lh dist/
+
+      - name: Verify wheel contents, CUDA csrc inclusion & vLLM plugin entry points
+        run: |
+          python -m venv /tmp/verify_venv
+          /tmp/verify_venv/bin/pip install --no-deps dist/*.whl
+          /tmp/verify_venv/bin/python - <<'PY'
+          import importlib.metadata as md
+          import zipfile
+          from pathlib import Path
+
+          eps = {ep.name: ep.value for ep in md.entry_points(group="vllm.general_plugins")}
+          expected = {
+              "honeycomb_kv": "honeycomb_kv:register",
+              "inkling_v100": "inkling_v100:register",
+              "q27fuse": "q27fuse:register",
+              "q4sfuse": "q4sfuse:register",
+          }
+          for k, v in expected.items():
+              assert eps.get(k) == v, f"Missing/mismatched entry point {k}: got {eps.get(k)!r}"
+          print("Verified vllm.general_plugins entry points:", expected)
+
+          for pkg, min_cu in [("inkling_v100", 18), ("q27fuse", 20), ("q4sfuse", 13)]:
+              whls = list(Path("dist").glob(f"{pkg}-*.whl"))
+              assert len(whls) == 1, f"Expected 1 wheel for {pkg}, found {whls}"
+              with zipfile.ZipFile(whls[0]) as zf:
+                  cu = [n for n in zf.namelist() if n.endswith(".cu")]
+                  assert len(cu) >= min_cu, f"{whls[0].name} has only {len(cu)} .cu files (<{min_cu})"
+                  print(f"Verified {whls[0].name}: {len(cu)} .cu files bundled")
+          PY
+
+  cpu-tests:
+    name: CPU Unit & Trace Regression Tests (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install CPU test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest numpy aiohttp
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Run CPU unit & trace regression suites
+        run: pytest -v tests/unit tests/traces --junitxml="pytest-cpu-py${{ matrix.python-version }}.xml"
+
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-cpu-py${{ matrix.python-version }}
+          path: pytest-cpu-py${{ matrix.python-version }}.xml
+          retention-days: 14

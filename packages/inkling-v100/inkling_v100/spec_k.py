@@ -17,11 +17,15 @@ Zero edits to 1Cat-vLLM site-packages:
 
 from __future__ import annotations
 
+import logging
 import os
 
-from vllm.logger import init_logger
+try:
+    from vllm.logger import init_logger
 
-log = init_logger("vllm.inkling_v100.spec_k")
+    log = init_logger("vllm.inkling_v100.spec_k")
+except Exception:
+    log = logging.getLogger("inkling_v100.spec_k")
 
 
 def spec_k_config() -> list[tuple[int, int]] | None:

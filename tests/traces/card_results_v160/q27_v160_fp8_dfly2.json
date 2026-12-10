@@ -1,0 +1,221 @@
+{
+  "label": "q27_v160_fp8_dfly2",
+  "model": "qwen3.8-27b",
+  "context_mode": "long",
+  "timestamp": "2026-12-05T23:20:34Z",
+  "panels": {
+    "agentic": {
+      "1": {
+        "sessions": 1,
+        "n_ok": 3,
+        "n_err": 0,
+        "wall_s": 10.015,
+        "total_prompt_tokens": 57254,
+        "total_output_tokens": 1536,
+        "mean_prompt_tokens": 19084.7,
+        "max_prompt_tokens": 19426,
+        "agg_out_tok_s": 153.37,
+        "interactivity_tok_s_p50": 286.01,
+        "interactivity_tok_s_mean": 285.12,
+        "ttft_ms_p50": 268.2,
+        "ttft_ms_p95": 3717.8,
+        "itl_ms_p99": 23.3
+      },
+      "4": {
+        "sessions": 4,
+        "n_ok": 12,
+        "n_err": 0,
+        "wall_s": 28.819,
+        "total_prompt_tokens": 215999,
+        "total_output_tokens": 6144,
+        "mean_prompt_tokens": 17999.9,
+        "max_prompt_tokens": 29209,
+        "agg_out_tok_s": 213.19,
+        "interactivity_tok_s_p50": 137.57,
+        "interactivity_tok_s_mean": 118.95,
+        "ttft_ms_p50": 514.4,
+        "ttft_ms_p95": 14072.0,
+        "itl_ms_p99": 557.5
+      },
+      "8": {
+        "sessions": 8,
+        "n_ok": 24,
+        "n_err": 0,
+        "wall_s": 52.308,
+        "total_prompt_tokens": 439992,
+        "total_output_tokens": 12288,
+        "mean_prompt_tokens": 18333,
+        "max_prompt_tokens": 29933,
+        "agg_out_tok_s": 234.92,
+        "interactivity_tok_s_p50": 81.26,
+        "interactivity_tok_s_mean": 69.93,
+        "ttft_ms_p50": 512.9,
+        "ttft_ms_p95": 27566.7,
+        "itl_ms_p99": 896.7
+      },
+      "16": {
+        "sessions": 16,
+        "n_ok": 48,
+        "n_err": 0,
+        "wall_s": 96.893,
+        "total_prompt_tokens": 866682,
+        "total_output_tokens": 24576,
+        "mean_prompt_tokens": 18055.9,
+        "max_prompt_tokens": 29459,
+        "agg_out_tok_s": 253.64,
+        "interactivity_tok_s_p50": 44.82,
+        "interactivity_tok_s_mean": 40.96,
+        "ttft_ms_p50": 639.7,
+        "ttft_ms_p95": 53899.5,
+        "itl_ms_p99": 949.7
+      }
+    },
+    "prefill": {
+      "1x128": {
+        "batch": 1,
+        "target_len": 128,
+        "actual_total_tokens": 301,
+        "ttft_ms_median": 111.4,
+        "prefill_tok_s": 2388.0,
+        "n_err": 0
+      },
+      "1x256": {
+        "batch": 1,
+        "target_len": 256,
+        "actual_total_tokens": 483,
+        "ttft_ms_median": 131.9,
+        "prefill_tok_s": 2988.2,
+        "n_err": 0
+      },
+      "4x128": {
+        "batch": 4,
+        "target_len": 128,
+        "actual_total_tokens": 1188,
+        "ttft_ms_median": 338.9,
+        "prefill_tok_s": 2915.6,
+        "n_err": 0
+      },
+      "1x1K": {
+        "batch": 1,
+        "target_len": 1024,
+        "actual_total_tokens": 1280,
+        "ttft_ms_median": 298.6,
+        "prefill_tok_s": 3994.9,
+        "n_err": 0
+      },
+      "1x4K": {
+        "batch": 1,
+        "target_len": 4096,
+        "actual_total_tokens": 3936,
+        "ttft_ms_median": 874.4,
+        "prefill_tok_s": 4620.3,
+        "n_err": 0
+      },
+      "1x8K": {
+        "batch": 1,
+        "target_len": 8192,
+        "actual_total_tokens": 8397,
+        "ttft_ms_median": 1749.3,
+        "prefill_tok_s": 4791.2,
+        "n_err": 0
+      },
+      "1x16K": {
+        "batch": 1,
+        "target_len": 16384,
+        "actual_total_tokens": 17233,
+        "ttft_ms_median": 3692.1,
+        "prefill_tok_s": 4655.0,
+        "n_err": 0
+      },
+      "1x32K": {
+        "batch": 1,
+        "target_len": 28000,
+        "actual_total_tokens": 28308,
+        "ttft_ms_median": 6392.3,
+        "prefill_tok_s": 4478.2,
+        "n_err": 0
+      }
+    },
+    "decode": {
+      "1": {
+        "C": 1,
+        "n_ok": 1,
+        "n_err": 0,
+        "wall_s": 5.01,
+        "out_len": 192,
+        "overlap_s": 0.782,
+        "kv_overflow_queue": false,
+        "total_prompt_tokens": 19355,
+        "mean_prompt_tokens": 19355.0,
+        "max_prompt_tokens": 19355,
+        "agg_decode_tok_s": 241.9,
+        "sum_req_decode_tok_s": 244.1,
+        "per_user_tok_s_p50": 244.13,
+        "method": "overlap_window"
+      },
+      "4": {
+        "C": 4,
+        "n_ok": 4,
+        "n_err": 0,
+        "wall_s": 18.32,
+        "out_len": 192,
+        "overlap_s": 0.722,
+        "kv_overflow_queue": false,
+        "total_prompt_tokens": 74157,
+        "mean_prompt_tokens": 18539.2,
+        "max_prompt_tokens": 28784,
+        "agg_decode_tok_s": 737.7,
+        "sum_req_decode_tok_s": 264.3,
+        "per_user_tok_s_p50": 25.87,
+        "method": "overlap_window"
+      },
+      "8": {
+        "C": 8,
+        "n_ok": 8,
+        "n_err": 0,
+        "wall_s": 34.71,
+        "out_len": 192,
+        "overlap_s": 0.734,
+        "kv_overflow_queue": false,
+        "total_prompt_tokens": 145924,
+        "mean_prompt_tokens": 18240.5,
+        "max_prompt_tokens": 28171,
+        "agg_decode_tok_s": 1061.7,
+        "sum_req_decode_tok_s": 266.1,
+        "per_user_tok_s_p50": 17.95,
+        "method": "overlap_window"
+      },
+      "16": {
+        "C": 16,
+        "n_ok": 16,
+        "n_err": 0,
+        "wall_s": 76.21,
+        "out_len": 640,
+        "overlap_s": 4.791,
+        "kv_overflow_queue": false,
+        "total_prompt_tokens": 292531,
+        "mean_prompt_tokens": 18283.2,
+        "max_prompt_tokens": 28822,
+        "agg_decode_tok_s": 1200.1,
+        "sum_req_decode_tok_s": 443.3,
+        "per_user_tok_s_p50": 25.93,
+        "method": "overlap_window"
+      },
+      "32": {
+        "C": 32,
+        "skipped_overflow": true,
+        "est_kv": 678174,
+        "kv_capacity": 700043
+      }
+    }
+  },
+  "boot_s": 291,
+  "kv_cache_tokens": 700043,
+  "max_conc_x": 21.36,
+  "spec_decode_num_drafts_total": 22864.0,
+  "spec_decode_num_draft_tokens_total": 70810.0,
+  "spec_decode_num_accepted_tokens_total": 34528.0,
+  "prefix_cache_hits_total": 1041920.0,
+  "prefix_cache_queries_total": 2244270.0,
+  "overall_tau": 2.51
+}

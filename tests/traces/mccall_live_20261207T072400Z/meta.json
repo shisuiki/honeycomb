@@ -1,0 +1,151 @@
+{
+  "trace_id": "mccall_live_20261207T072400Z",
+  "source": "archived_vllm_log+prom+state",
+  "run_id": 3,
+  "start_iso": "2026-12-07T07:08:15Z",
+  "updated_iso": "2026-12-07T07:14:25Z",
+  "duration_s": 380.0,
+  "endpoint": {
+    "baseUrl": "http://127.0.0.1:8001/v1",
+    "model": "Qwen4-35B-A3B-UD-Q6_K_XL"
+  },
+  "config": {
+    "activeCount": 12,
+    "thinkingLevel": "high",
+    "temperature": 0.7,
+    "maxRounds": 10,
+    "staggerMs": 350,
+    "maxTokens": 16384
+  },
+  "prompt": "Build a panoramic 3D tribute to Robert McCall's The Prologue and the Promise, sweeping across eras from left (x = -50) to right (x = +50):\n\nWest (x = -50..-22): Swirling dramatic cloud banks above ancient monuments\u2014pyramids, an obelisk, a hilltop Parthenon, a tiered pagoda, and sunlit rolling plains.\nCenter-West (x = -22..+4): Mid-era landmarks (hot-air balloons drifting upward, Eiffel Tower, tall obelisk/monument, domes) framed by grassy wildflower foreground hills (z = +15..+35) with small silhouetted travelers gazing east toward the future.\nCenter-East (x = +4..+32): A radiant golden sunburst over a soaring white-and-gold retro-futuristic metropolis\u2014cantilevered saucer terraces, needle spires, a tall central fountain, and streaking sky-shuttles.\nEast (x = +28..+55): A seamless transition into a deep starry cosmos with glowing nebula wisps, golden saucer ships, launching spacecraft with exhaust trails, rotating orbital ring stations, and luminous biosphere domes.",
+  "referenceText": "Palette: radiant sunburst gold #fde047 / #f59e0b, crisp futuristic alabaster #f8fafc, wildflower meadow #4d7c0f & #84cc16, dramatic storm-cloud slate #475569, cosmic midnight #0b1026, nebula violet #6366f1. Keep the camera sightline open from the southern foreground hills (z = +25..+45) looking north/northeast across the full -50..+50 panorama.",
+  "referenceImageNote": "Extracted reference image dominant hex palette: #604020, #c0c0c0, #806040, #e0e0e0, #604060, #806080.",
+  "totals": {
+    "requests": 120,
+    "prompt_tokens": 1183698,
+    "cached_tokens": 933824,
+    "prefix_hit_pct": 78.9,
+    "completion_tokens": 131870,
+    "avg_tok_s_per_user": 39.9,
+    "avg_spec_step_ms": 75.7,
+    "mean_ttft_ms": 799.8,
+    "tau": 3.02,
+    "preemptions": 0,
+    "modules_built": 12,
+    "total_meshes": 779
+  },
+  "concurrency_breakdown": {
+    "1": {
+      "n_windows_10s": 1,
+      "med_per_user_tok_s": 127.8,
+      "max_per_user_tok_s": 127.8,
+      "med_agg_tok_s": 127.8,
+      "max_agg_tok_s": 127.8,
+      "med_tau": 2.71,
+      "med_step_ms": 21.2
+    },
+    "2": {
+      "n_windows_10s": 3,
+      "med_per_user_tok_s": 174.2,
+      "max_per_user_tok_s": 193.2,
+      "med_agg_tok_s": 348.3,
+      "max_agg_tok_s": 386.4,
+      "med_tau": 3.24,
+      "med_step_ms": 16.8
+    },
+    "3": {
+      "n_windows_10s": 1,
+      "med_per_user_tok_s": 130.2,
+      "max_per_user_tok_s": 130.2,
+      "med_agg_tok_s": 390.7,
+      "max_agg_tok_s": 390.7,
+      "med_tau": 2.9,
+      "med_step_ms": 22.3
+    },
+    "4": {
+      "n_windows_10s": 2,
+      "med_per_user_tok_s": 97.2,
+      "max_per_user_tok_s": 119.2,
+      "med_agg_tok_s": 388.9,
+      "max_agg_tok_s": 476.8,
+      "med_tau": 3.11,
+      "med_step_ms": 32.9
+    },
+    "6": {
+      "n_windows_10s": 1,
+      "med_per_user_tok_s": 71.0,
+      "max_per_user_tok_s": 71.0,
+      "med_agg_tok_s": 426.1,
+      "max_agg_tok_s": 426.1,
+      "med_tau": 3.54,
+      "med_step_ms": 49.8
+    },
+    "7": {
+      "n_windows_10s": 1,
+      "med_per_user_tok_s": 85.3,
+      "max_per_user_tok_s": 85.3,
+      "med_agg_tok_s": 597.3,
+      "max_agg_tok_s": 597.3,
+      "med_tau": 4.41,
+      "med_step_ms": 51.7
+    },
+    "9": {
+      "n_windows_10s": 3,
+      "med_per_user_tok_s": 37.1,
+      "max_per_user_tok_s": 38.8,
+      "med_agg_tok_s": 333.8,
+      "max_agg_tok_s": 348.8,
+      "med_tau": 2.95,
+      "med_step_ms": 79.5
+    },
+    "10": {
+      "n_windows_10s": 7,
+      "med_per_user_tok_s": 31.1,
+      "max_per_user_tok_s": 42.7,
+      "med_agg_tok_s": 311.5,
+      "max_agg_tok_s": 426.9,
+      "med_tau": 3.27,
+      "med_step_ms": 96.9
+    },
+    "11": {
+      "n_windows_10s": 8,
+      "med_per_user_tok_s": 34.8,
+      "max_per_user_tok_s": 38.5,
+      "med_agg_tok_s": 382.9,
+      "max_agg_tok_s": 423.2,
+      "med_tau": 3.16,
+      "med_step_ms": 84.8
+    },
+    "12": {
+      "n_windows_10s": 10,
+      "med_per_user_tok_s": 28.8,
+      "max_per_user_tok_s": 33.2,
+      "med_agg_tok_s": 345.7,
+      "max_agg_tok_s": 398.0,
+      "med_tau": 2.5,
+      "med_step_ms": 83.8
+    }
+  },
+  "spec_decode_summary": {
+    "drafts_total": 43643,
+    "accepted_tokens_total": 88179,
+    "accepted_per_pos": [
+      29648,
+      19996,
+      13971,
+      9685,
+      6787,
+      4759,
+      3333
+    ],
+    "per_pos_rate": [
+      0.679,
+      0.458,
+      0.32,
+      0.222,
+      0.156,
+      0.109,
+      0.076
+    ]
+  }
+}

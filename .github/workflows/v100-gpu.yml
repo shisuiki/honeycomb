@@ -1,0 +1,59 @@
+name: V100 Hardware Verification (Self-Hosted)
+
+# Public-repo security: NEVER trigger self-hosted GPU runners on pull_request from forks.
+# Run manually via Actions -> V100 Hardware Verification (Self-Hosted) -> Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "V100 verification suite to run"
+        required: true
+        default: "quick-parity"
+        type: choice
+        options:
+          - quick-parity
+          - sm70-compile
+          - sm-split-microbench
+          - full-cuda-tests
+      cuda_visible_devices:
+        description: "GPU index/list to isolate test execution (e.g. 2 or 4)"
+        required: false
+        default: "2"
+        type: string
+      python_bin:
+        description: "Python interpreter in the 1Cat-vLLM virtualenv"
+        required: false
+        default: "/data/venvs/1cat_161/bin/python"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v100-hardware-${{ inputs.cuda_visible_devices }}
+  cancel-in-progress: false
+
+jobs:
+  v100-verify:
+    name: V100 sm_70 (${{ inputs.suite }})
+    runs-on: [self-hosted, linux, x64, v100]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run V100 hardware suite
+        env:
+          CUDA_VISIBLE_DEVICES: ${{ inputs.cuda_visible_devices }}
+          PYTHON_BIN: ${{ inputs.python_bin }}
+        run: bash tests/ci/run_v100_suite.sh "${{ inputs.suite }}"
+
+      - name: Upload microbenchmark JSON results (if produced)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v100-${{ inputs.suite }}-${{ github.run_id }}
+          path: |
+            *.json
+            tests/benchmarks/micro/v100_sm_split/*.json
+          if-no-files-found: ignore
+          retention-days: 30

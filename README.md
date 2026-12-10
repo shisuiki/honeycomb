@@ -1,5 +1,8 @@
 # Honeycomb
 
+[![CI](https://github.com/shisuiki/honeycomb/actions/workflows/ci.yml/badge.svg)](https://github.com/shisuiki/honeycomb/actions/workflows/ci.yml)
+[![Volta sm_70 CUDA Compile](https://github.com/shisuiki/honeycomb/actions/workflows/sm70-cuda-build.yml/badge.svg)](https://github.com/shisuiki/honeycomb/actions/workflows/sm70-cuda-build.yml)
+
 ![Honeycomb — Tiny local swarms on sm_70](docs/assets/honeycomb_splash.png)
 
 A collection of zero-spill multi-kernels and model-specific serving packages for Volta (`sm_70`) — pairing trained zero-KV `DFly2-KV` V2 speculative drafters with zero-calibration KV compression (`TurboQuant K6V4`, unified Host-Slab `TS-QJL2`, native GPU `NVFP4` QSA KV + selective Host-UVA refinement) and host-level `1053 MHz` HBM2 V100 ops tooling on top of unmodified [`1Cat-vLLM v1.6.0`](https://github.com/1CatAI/1Cat-vLLM/releases/tag/v1.6.0).
@@ -26,19 +29,31 @@ All three Volta packages register via standard `vllm.general_plugins` entry poin
 
 ```text
 honeycomb/
+├── .github/workflows/     # GitHub Actions CI/CD (CPU tests, lint, wheel builds, sm_70 NVCC audit, V100 dispatch, release CD)
 ├── CHANGELOG.md           # Release history (Added / Removed / Fixed)
+├── pyproject.toml         # Root pytest & ruff configuration
 ├── docs/                  # Centralized documentation & diagrams
 │   ├── qwen3-27b.md
 │   ├── inkling2-mini.md
 │   ├── qwen4-35b-a3b.md
 │   ├── v100-ops.md        # Recommended 1053 MHz HBM2 unlock, power balancing, idle governor & ECC-off health ops
 │   └── assets/
-├── packages/              # Self-contained, model/runtime-independent packages
-│   ├── q27fuse/           # Qwen3.8-27B sm_70 plugin, CUDA kernels, tools, tests
-│   ├── inkling-v100/      # Inkling-2-Mini sm_70 plugin, CUDA kernels, tools, tests
-│   └── q4sfuse/           # Qwen4-35B-A3B (Q4S) sm_70 plugin, CUDA kernels, tools, tests
-├── tools/
-│   └── v100-ops/          # Card-to-card power sweep/balancer, idle SM governor, canary & VRAM scrub
+├── packages/              # Self-contained installable vLLM plugin packages
+│   ├── honeycomb-kv/      # 3-tier hybrid KV offload (VRAM -> Host DRAM -> O_DIRECT Flash Ring) + Host-UVA slab preservation
+│   ├── q27fuse/           # Qwen3.8-27B sm_70 plugin, CUDA kernels, build.sh, serve/quant tools
+│   ├── inkling-v100/      # Inkling-2-Mini sm_70 plugin, CUDA kernels, build.sh, serve/quant tools
+│   └── q4sfuse/           # Qwen4-35B-A3B (Q4S) sm_70 plugin, CUDA kernels, build.sh, serve tool
+├── tests/                 # Unified test suites, CUDA parity checks, microbenchmarks, sweeps, traces & CI scripts
+│   ├── unit/              # Fast CPU unit tests (packages, flash ring, DP2 router, AOT warmup, KV methods)
+│   ├── kv_methods/        # Reference KV quantization algorithms & offline evaluators
+│   ├── cuda/              # Volta sm_70 CUDA kernel parity & CUDA-graph unit suites (honeycomb_kv, q4sfuse, q27fuse, inkling_v100)
+│   ├── benchmarks/        # Microbenchmarks (v100_sm_split, UVA/HBM2, Host-Slab Pareto), live suites & sweep scripts
+│   ├── traces/            # Sanitized live swarm traces & golden benchmark baselines + pytest regression checks
+│   └── ci/                # Headless sm_70 NVCC compile/spill checker & V100 hardware test runner
+├── tools/                 # Operational & serving utilities
+│   ├── dp2_prefix_router.py   # Prefix-cache-aware DP=2 OpenAI router for 2x TP4 V100 replicas
+│   ├── vllm_aot_warmup.py     # Startup health-check + AOT Triton warmup probe
+│   └── v100-ops/              # Card-to-card power sweep/balancer, idle SM governor, canary & VRAM scrub
 └── weights/               # Quantized auxiliary safetensors (Git LFS)
     ├── qwen3-27b/         # H_32 1-bit selection planes
     └── inkling2-mini/     # Offline absmax FP8 dense weights (optional; `auto` mode quantizes online at load)
@@ -58,6 +73,7 @@ honeycomb/
 
    ```bash
    git clone https://github.com/shisuiki/honeycomb.git && cd honeycomb
+   pip install --no-build-isolation --no-deps -e packages/honeycomb-kv
    pip install --no-build-isolation --no-deps -e packages/q27fuse
    pip install --no-build-isolation --no-deps -e packages/inkling-v100
    pip install --no-build-isolation --no-deps -e packages/q4sfuse
@@ -68,6 +84,7 @@ honeycomb/
    ```bash
    packages/q27fuse/build.sh
    packages/inkling-v100/build.sh
+   packages/q4sfuse/build.sh
    ```
 
 5. Serve:
@@ -117,6 +134,23 @@ honeycomb/
      ```
 
 See [docs/qwen3-27b.md](docs/qwen3-27b.md), [docs/inkling2-mini.md](docs/inkling2-mini.md), [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md), and [docs/v100-ops.md](docs/v100-ops.md) for architecture notes, `1053 MHz` `v1.6.0` benchmark tables, and optional flags.
+
+## Testing, Benchmarks & CI/CD
+
+All unit tests, Volta `sm_70` CUDA parity suites, microbenchmarks, multi-config sweep scripts, and sanitized reference traces live under [`tests/`](tests/README.md):
+
+```bash
+# Fast CPU unit & trace regression suite (runs in CI on every push & PR)
+pytest
+
+# Headless Volta sm_70 NVCC compilation + ptxas zero-spill check (no GPU needed)
+python3 tests/ci/check_sm70_compile.py --scope all --strict-zero-spills
+
+# On a Tesla V100 host: run quick parity or full CUDA suites
+CUDA_VISIBLE_DEVICES=0 bash tests/ci/run_v100_suite.sh quick-parity
+```
+
+See [`tests/README.md`](tests/README.md) for the full suite layout, benchmark sweeps, trace archive guide, and GitHub Actions workflow overview.
 
 ## License
 

@@ -1,0 +1,117 @@
+{
+  "tag": "300W",
+  "gpu": "Tesla V100-SXM2-16GB",
+  "n_sms": 80,
+  "exp1_spike_duration": [
+    {
+      "dur_ms": 20,
+      "zero": {
+        "tflops": 110.16,
+        "actual_ms": 20.02,
+        "clk_min_mhz": 1447,
+        "clk_end_mhz": 1447,
+        "pwr_mean_w": 83.6,
+        "pwr_max_w": 83.6,
+        "recovery_95pct_ms": 129.3
+      },
+      "rand": {
+        "tflops": 116.63,
+        "actual_ms": 20.02,
+        "clk_min_mhz": 1530,
+        "clk_end_mhz": 1530,
+        "pwr_mean_w": 145.0,
+        "pwr_max_w": 163.6,
+        "recovery_95pct_ms": 0.0
+      },
+      "cap_loss_pct": -5.87
+    },
+    {
+      "dur_ms": 50,
+      "zero": {
+        "tflops": 116.7,
+        "actual_ms": 50.02,
+        "clk_min_mhz": 1530,
+        "clk_end_mhz": 1530,
+        "pwr_mean_w": 130.3,
+        "pwr_max_w": 158.3,
+        "recovery_95pct_ms": 0.0
+      },
+      "rand": {
+        "tflops": 116.77,
+        "actual_ms": 50.02,
+        "clk_min_mhz": 1530,
+        "clk_end_mhz": 1530,
+        "pwr_mean_w": 196.1,
+        "pwr_max_w": 261.5,
+        "recovery_95pct_ms": 0.0
+      },
+      "cap_loss_pct": -0.06
+    },
+    {
+      "dur_ms": 100,
+      "zero": {
+        "tflops": 116.74,
+        "actual_ms": 100.02,
+        "clk_min_mhz": 1530,
+        "clk_end_mhz": 1530,
+        "pwr_mean_w": 146.5,
+        "pwr_max_w": 162.7,
+        "recovery_95pct_ms": 0.0
+      },
+      "rand": {
+        "tflops": 116.84,
+        "actual_ms": 100.02,
+        "clk_min_mhz": 1530,
+        "clk_end_mhz": 1530,
+        "pwr_mean_w": 234.6,
+        "pwr_max_w": 276.2,
+        "recovery_95pct_ms": 0.0
+      },
+      "cap_loss_pct": -0.09
+    },
+    {
+      "dur_ms": 250,
+      "zero": {
+        "tflops": 116.77,
+        "actual_ms": 250.02,
+        "clk_min_mhz": 1530,
+        "clk_end_mhz": 1530,
+        "pwr_mean_w": 156.5,
+        "pwr_max_w": 163.6,
+        "recovery_95pct_ms": 0.0
+      },
+      "rand": {
+        "tflops": 116.86,
+        "actual_ms": 250.03,
+        "clk_min_mhz": 1530,
+        "clk_end_mhz": 1530,
+        "pwr_mean_w": 258.5,
+        "pwr_max_w": 276.7,
+        "recovery_95pct_ms": 0.0
+      },
+      "cap_loss_pct": -0.08
+    },
+    {
+      "dur_ms": 500,
+      "zero": {
+        "tflops": 116.77,
+        "actual_ms": 500.02,
+        "clk_min_mhz": 1530,
+        "clk_end_mhz": 1530,
+        "pwr_mean_w": 160.6,
+        "pwr_max_w": 164.1,
+        "recovery_95pct_ms": 0.0
+      },
+      "rand": {
+        "tflops": 116.9,
+        "actual_ms": 500.02,
+        "clk_min_mhz": 1530,
+        "clk_end_mhz": 1530,
+        "pwr_mean_w": 269.0,
+        "pwr_max_w": 277.6,
+        "recovery_95pct_ms": 0.0
+      },
+      "cap_loss_pct": -0.11
+    }
+  ]
+}
