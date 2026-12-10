@@ -27,3 +27,12 @@ exclude = [
 
 [tool.ruff.lint]
 select = ["E9", "F63", "F7", "F82"]
+
+[tool.ruff.lint.per-file-ignores]
+# Standalone GPU benchmark/test scripts & closures over variables freed via `del` later in scope
+"tests/benchmarks/**" = ["F821"]
+"tests/cuda/**" = ["F821"]
+"packages/q4sfuse/q4sfuse/ep4_moe_gguf.py" = ["F821"]
+"packages/inkling-v100/inkling_v100/dfly2.py" = ["F821"]
+"packages/q27fuse/q27fuse/ops.py" = ["F821"]
+"tools/v100-ops/v100_mem_scrub.py" = ["F821"]

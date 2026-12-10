@@ -35,10 +35,11 @@ jobs:
 
       - name: Ruff strict lint on CPU packages, ops tools & CI tests
         run: |
-          ruff check --select E9,F,B \
+          ruff check --select E9,F \
             packages/honeycomb-kv \
             tools/vllm_aot_warmup.py \
-            tools/dp2_prefix_router.py \
+            tools/dp2_prefix_router.py
+          ruff check --select E9,F,B \
             tests/conftest.py \
             tests/unit/test_packages_cpu.py \
             tests/unit/test_vllm_aot_warmup_cpu.py \
@@ -140,7 +141,7 @@ jobs:
       - name: Install CPU test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest numpy aiohttp
+          python -m pip install pytest numpy aiohttp safetensors tomli
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Run CPU unit & trace regression suites

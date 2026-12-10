@@ -28,7 +28,7 @@ jobs:
 
       - name: Install build & test dependencies
         run: |
-          python -m pip install --upgrade pip build wheel pytest numpy aiohttp
+          python -m pip install --upgrade pip build wheel pytest numpy aiohttp safetensors tomli
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Build all Honeycomb packages
