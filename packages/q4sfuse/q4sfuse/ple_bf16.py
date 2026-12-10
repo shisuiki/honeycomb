@@ -102,6 +102,38 @@ def ple_prec_setting() -> str:
     return "auto"
 
 
+def uva_sm_split_enabled() -> bool:
+    """Master toggle for Volta SM-split async Host-UVA prefetching (default ON)."""
+    return (os.environ.get("Q4S_UVA_SM_SPLIT", "1") or "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def ple_aux_sms() -> int:
+    """Persistent CTA cap for async Layer-0/1 PLE Host-UVA prefetch (0 = unbounded)."""
+    if not uva_sm_split_enabled():
+        return 0
+    raw = (os.environ.get("Q4S_PLE_AUX_SMS", "8") or "8").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 8
+
+
+def uva_aux_smem_bytes() -> int:
+    """Dynamic SMEM per aux UVA CTA (default 53248 B = 52 KiB -> 1 CTA/SM Volta exclusivity)."""
+    if not uva_sm_split_enabled():
+        return 0
+    raw = (os.environ.get("Q4S_UVA_AUX_SMEM", "53248") or "53248").strip()
+    try:
+        return max(0, min(53248, int(raw)))
+    except ValueError:
+        return 53248
+
+
 def enabled() -> bool:
     return ple_prec_setting() != "off"
 
@@ -365,6 +397,46 @@ def _register_custom_op() -> None:
         fake_impl=q4s_ple_uva_gather_fake,
     )
 
+    def q4s_ple_uva_gather_masked(
+        input_ids: torch.Tensor,
+        input_mask: torch.Tensor,
+        output: torch.Tensor,
+        layer_name: str,
+        use_host_table: bool,
+        fmt_id: int,
+    ) -> None:
+        if input_ids.numel() == 0:
+            return
+        table = get_forward_context().no_compile_layers[layer_name]
+        if use_host_table:
+            device_index = (
+                torch.accelerator.current_device_index()
+                if input_ids.device.index is None
+                else input_ids.device.index
+            )
+            weight_ptr = int(table._accelerator_weight_ptrs[device_index])
+        else:
+            weight_ptr = int(table._device_table_ptr)
+        ext = load_ple_uva_ext()
+        ext.ple_uva_gather_ex(weight_ptr, input_ids, output, int(fmt_id), input_mask, 0, 0)
+
+    def q4s_ple_uva_gather_masked_fake(
+        input_ids: torch.Tensor,
+        input_mask: torch.Tensor,
+        output: torch.Tensor,
+        layer_name: str,
+        use_host_table: bool,
+        fmt_id: int,
+    ) -> None:
+        return
+
+    direct_register_custom_op(
+        op_name="q4s_ple_uva_gather_masked",
+        op_func=q4s_ple_uva_gather_masked,
+        mutates_args=["output"],
+        fake_impl=q4s_ple_uva_gather_masked_fake,
+    )
+
     # Backward-compatible op name alias for existing callers/tests.
     def q4s_ple_bf16_pinned_gather(
         input_ids: torch.Tensor,
@@ -543,6 +615,63 @@ def _load_bf16_shards_into_pinned_table(
     return copied_rows
 
 
+def _run_uva_forward_masked(embedding: Any, input_: torch.Tensor, mode: int) -> torch.Tensor:
+    """TP-aware UVA PLE forward skipping out-of-shard PCIe reads (4x less PCIe traffic on TP=4)."""
+    from vllm.distributed import tensor_model_parallel_all_reduce
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        get_masked_input_and_mask,
+    )
+
+    device_index = (
+        torch.accelerator.current_device_index()
+        if input_.device.index is None
+        else input_.device.index
+    )
+    host_ptr = embedding._accelerator_weight_ptrs.get(device_index)
+    if host_ptr is None:
+        embedding.get_accelerator_weight(input_.device)
+
+    input_mask = None
+    masked_input = input_
+    if embedding.tp_size > 1:
+        masked_input, input_mask = get_masked_input_and_mask(
+            input_,
+            embedding.shard_indices.org_vocab_start_index,
+            embedding.shard_indices.org_vocab_end_index,
+            embedding.shard_indices.num_org_vocab_padding,
+            embedding.shard_indices.added_vocab_start_index,
+            embedding.shard_indices.added_vocab_end_index,
+        )
+    flat_ids = masked_input.long().reshape(-1).contiguous()
+    output = torch.empty(
+        (*input_.shape, embedding.embedding_dim),
+        dtype=embedding._output_dtype,
+        device=input_.device,
+    )
+    out_flat = output.reshape(-1, embedding.embedding_dim)
+    if input_mask is not None:
+        flat_mask = input_mask.reshape(-1).contiguous()
+        torch.ops.vllm.q4s_ple_uva_gather_masked(
+            flat_ids,
+            flat_mask,
+            out_flat,
+            embedding.layer_name,
+            True,
+            mode,
+        )
+    else:
+        torch.ops.vllm.q4s_ple_uva_gather(
+            flat_ids,
+            out_flat,
+            embedding.layer_name,
+            True,
+            mode,
+        )
+    if embedding.tp_size > 1:
+        return tensor_model_parallel_all_reduce(output)
+    return output
+
+
 def _run_uva_lookup(embedding: Any, input_: torch.Tensor, mode: int) -> torch.Tensor:
     device_index = (
         torch.accelerator.current_device_index()
@@ -628,6 +757,7 @@ def install() -> None:
         orig_materialize = PinnedCls.materialize_tables
         orig_plan = PinnedCls._plan_placement
         orig_lookup = PinnedCls.embedding_lookup
+        orig_pinned_forward = PinnedCls.forward
         orig_ngram_load = NGramCls.load_weights
 
         def _patched_pinned_init(self, *args: Any, **kwargs: Any) -> None:
@@ -755,10 +885,27 @@ def install() -> None:
                 loaded.add("ngram_embedding.weight")
             return loaded
 
+        def _patched_pinned_forward(
+            self, input_: torch.Tensor, remote_rows: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            mode = getattr(self, "_q4s_ple_mode", None)
+            if (
+                remote_rows is None
+                and getattr(self, "_q4s_bf16_ple", False)
+                and mode is not None
+                and input_.is_cuda
+                and getattr(self, "_host_rows", 0) > 0
+                and getattr(self, "_device_rows", 0) == 0
+                and getattr(self, "_disk_rows", 0) == 0
+            ):
+                return _run_uva_forward_masked(self, input_, mode)
+            return orig_pinned_forward(self, input_, remote_rows)
+
         PinnedCls.__init__ = _patched_pinned_init
         PinnedCls._plan_placement = _patched_plan_placement
         PinnedCls.materialize_tables = _patched_materialize_tables
         PinnedCls.embedding_lookup = _patched_embedding_lookup
+        PinnedCls.forward = _patched_pinned_forward
         NGramCls.load_weights = _patched_ngram_load_weights
         PinnedCls._q4s_bf16_patched = True
 
@@ -778,6 +925,7 @@ def install() -> None:
             orig_g_mat = GgufCls.materialize_tables
             orig_g_prep = GgufCls.prepare_accelerator_weight
             orig_g_lookup = GgufCls.embedding_lookup
+            orig_g_forward = GgufCls.forward
 
             def _patched_g_init(self, *args: Any, **kwargs: Any) -> None:
                 orig_g_init(self, *args, **kwargs)
@@ -946,11 +1094,28 @@ def install() -> None:
                 assert self._q4s_ple_mode is not None
                 return _run_uva_lookup(self, input_, self._q4s_ple_mode)
 
+            def _patched_g_forward(
+                self, input_: torch.Tensor, remote_rows: torch.Tensor | None = None
+            ) -> torch.Tensor:
+                mode = getattr(self, "_q4s_ple_mode", None)
+                if (
+                    remote_rows is None
+                    and getattr(self, "_q4s_gguf_ple_uva", False)
+                    and mode is not None
+                    and input_.is_cuda
+                    and getattr(self, "_host_rows", 0) > 0
+                    and getattr(self, "_device_rows", 0) == 0
+                    and getattr(self, "_disk_rows", 0) == 0
+                ):
+                    return _run_uva_forward_masked(self, input_, mode)
+                return orig_g_forward(self, input_, remote_rows)
+
             GgufCls.__init__ = _patched_g_init
             GgufCls.weight_loader = _patched_g_wl
             GgufCls.materialize_tables = _patched_g_mat
             GgufCls.prepare_accelerator_weight = _patched_g_prep
             GgufCls.embedding_lookup = _patched_g_lookup
+            GgufCls.forward = _patched_g_forward
             GgufCls._q4s_gguf_ple_patched = True
 
     # v1.6.1+ Layer-0/Layer-1 async PLE pinned-host prefetch compatibility & UVA acceleration:
@@ -973,6 +1138,10 @@ def install() -> None:
             try:
                 from vllm.forward_context import get_forward_context
                 from vllm.utils.torch_utils import vllm_lib
+
+                # Expand upstream 64-token decode prefetch cap to 256 (covers B=16 K=7 M=128 verify).
+                if int(getattr(ple_mod, "_PLE_PREFETCH_MAX_TOKENS", 64)) < 256:
+                    ple_mod._PLE_PREFETCH_MAX_TOKENS = 256
 
                 def _q4s_uva_ple_prefetch_start(
                     input_ids: torch.Tensor,
@@ -998,7 +1167,7 @@ def install() -> None:
                         state["active"] = False
                     ids_1d = input_ids.reshape(-1)
                     m = int(ids_1d.shape[0])
-                    max_m = int(getattr(ple_mod, "_PLE_PREFETCH_MAX_TOKENS", 64))
+                    max_m = int(getattr(ple_mod, "_PLE_PREFETCH_MAX_TOKENS", 256))
                     if (
                         not (1 <= m <= max_m)
                         or not ids_1d.is_cuda
@@ -1029,6 +1198,8 @@ def install() -> None:
                     state["ev_start"].record(cur_stream)
                     out_slice = state["buf"][:m]
                     ext = load_ple_uva_ext()
+                    aux_ctas = ple_aux_sms()
+                    aux_smem = uva_aux_smem_bytes()
                     with torch.cuda.stream(aux_stream):
                         aux_stream.wait_event(state["ev_start"])
                         ngram_ids = ple_emb.compute_ngram_ids(
@@ -1047,11 +1218,22 @@ def install() -> None:
                             )
                         flat_ids = masked_input.long().reshape(-1).contiguous()
                         out_flat = out_slice.view(-1, table.embedding_dim)
-                        ext.ple_uva_gather(int(host_ptr), flat_ids, out_flat, int(mode))
-                        if input_mask is not None:
-                            out_slice.view(
-                                m, ple_emb.ngram_heads, table.embedding_dim
-                            ).masked_fill_(input_mask.unsqueeze(-1), 0)
+                        flat_mask = (
+                            input_mask.reshape(-1).contiguous()
+                            if input_mask is not None
+                            else None
+                        )
+                        # Fused mask skip (4x less TP4 PCIe traffic) + persistent SM cap (aux_ctas)
+                        # leaves 72-76 SMs free for Layer-0 GDN/MoE Tensor-Core GEMMs!
+                        ext.ple_uva_gather_ex(
+                            int(host_ptr),
+                            flat_ids,
+                            out_flat,
+                            int(mode),
+                            flat_mask,
+                            aux_ctas,
+                            aux_smem,
+                        )
                         state["ev_done"].record(aux_stream)
                     state["active"] = True
                     return token
@@ -1095,8 +1277,13 @@ def install() -> None:
         PLELayerCls._supports_sm70_ple_prefetch = _patched_supports_sm70_ple_prefetch
         PLELayerCls._q4s_ple_prefetch_patched = True
         log.info(
-            "q4sfuse.ple_bf16: hooked v1.6.1 Layer-0/Layer-1 async PLE prefetch (uva_aux_stream=%s)",
+            "q4sfuse.ple_bf16: hooked v1.6.1 Layer-0/Layer-1 async PLE prefetch "
+            "(uva_aux_stream=%s, max_tokens=%d, sm_split=%s, aux_sms=%d, aux_smem=%d)",
             prefetch_impl_ok,
+            int(getattr(ple_mod, "_PLE_PREFETCH_MAX_TOKENS", 64)),
+            uva_sm_split_enabled(),
+            ple_aux_sms(),
+            uva_aux_smem_bytes(),
         )
 
     log.info(

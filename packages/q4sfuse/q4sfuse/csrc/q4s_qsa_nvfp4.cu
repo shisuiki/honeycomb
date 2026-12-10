@@ -652,6 +652,188 @@ __global__ void k_q4s_nvfp4_prep_write(
   }
 }
 
+// ============================================================================
+// 2b. Persistent SM-Capped Host-UVA Slab Write Kernels (for Volta SM-Splitting)
+//     Run on a dedicated aux UVA stream with 4..8 persistent CTAs so Host-UVA
+//     PCIe writes overlap cleanly behind QSA Indexer + GPU NVFP4 + FlashAttn!
+// ============================================================================
+constexpr int kMaxAuxDynSmem = 53248;  // 52 KiB (> 96 KiB / 2 on sm_70 -> 1 CTA/SM)
+
+template <auto KernelFn>
+inline void ensure_qsa_dyn_smem_optin(int smem_bytes) {
+  if (smem_bytes <= 49152) return;
+  static int s_configured = 0;
+  if (s_configured < smem_bytes) {
+    cudaError_t err = cudaFuncSetAttribute(
+        KernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+    TORCH_CHECK(err == cudaSuccess, "q4s_qsa_nvfp4: cudaFuncSetAttribute failed: ", cudaGetErrorString(err));
+    s_configured = smem_bytes;
+  }
+}
+
+template <bool SLOT_I64>
+__global__ void __launch_bounds__(64)
+k_q4s_host_slab_write_kv(
+    const __half* __restrict__ k_ptr,
+    int64_t k_stride0,
+    const __half* __restrict__ v_ptr,
+    int64_t v_stride0,
+    const void* __restrict__ slots_ptr,
+    uint8_t* __restrict__ host_slab,
+    int host_k_prec,
+    int host_v_prec,
+    int block_size,
+    int num_phys_blocks,
+    int M) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int my_prec = (warp == 0) ? host_k_prec : host_v_prec;
+  if (my_prec <= HOST_PREC_NONE) return;
+
+  const int k_bytes = host_plane_bytes(host_k_prec);
+  const int slot_bytes = k_bytes + host_plane_bytes(host_v_prec);
+  const int plane_off_bytes = (warp == 1) ? k_bytes : 0;
+
+  for (int m = static_cast<int>(blockIdx.x); m < M; m += static_cast<int>(gridDim.x)) {
+    const int64_t slot = SLOT_I64
+        ? reinterpret_cast<const int64_t*>(slots_ptr)[m]
+        : static_cast<int64_t>(reinterpret_cast<const int32_t*>(slots_ptr)[m]);
+    if (slot < 0) continue;
+    const int64_t phys_blk = slot / block_size;
+    if (phys_blk >= num_phys_blocks) continue;
+
+    const __half* src = ((warp == 0) ? (k_ptr + static_cast<int64_t>(m) * k_stride0)
+                                     : (v_ptr + static_cast<int64_t>(m) * v_stride0))
+                        + lane * 8;
+    uint8_t* h_dst = host_slab + slot * slot_bytes + plane_off_bytes;
+    if (my_prec == HOST_PREC_FP16) {
+      if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+        *reinterpret_cast<uint4*>(h_dst + lane * 16) = ldg16(src);
+      } else {
+        __half2 h2[4];
+#pragma unroll
+        for (int e = 0; e < 4; e++) h2[e] = __halves2half2(src[2 * e], src[2 * e + 1]);
+        *reinterpret_cast<uint4*>(h_dst + lane * 16) = *reinterpret_cast<const uint4*>(h2);
+      }
+    } else if (my_prec == HOST_PREC_INT8) {
+      float f[8];
+#pragma unroll
+      for (int e = 0; e < 8; e++) f[e] = __half2float(src[e]);
+      store_host_plane_f32<HOST_PREC_INT8>(f, h_dst, lane);
+    }
+  }
+}
+
+template <bool POS_I64, bool SLOT_I64, bool CS_FP32>
+__global__ void __launch_bounds__(64)
+k_q4s_host_slab_write_prep(
+    const __half* __restrict__ raw_qkv,
+    int64_t qkv_stride0,
+    const void* __restrict__ pos_ptr,
+    const void* __restrict__ cos_sin_cache,
+    int max_pos,
+    int rotary_dim,
+    const __half* __restrict__ k_norm_w,
+    float eps,
+    const void* __restrict__ slots_ptr,
+    uint8_t* __restrict__ host_slab,
+    int host_k_prec,
+    int host_v_prec,
+    int H_q,
+    int block_size,
+    int num_phys_blocks,
+    int M) {
+  __shared__ float sm_k[HD];
+  const int warp = threadIdx.x >> 5;  // 0 = K, 1 = V
+  const int lane = threadIdx.x & 31;
+  const int my_prec = (warp == 0) ? host_k_prec : host_v_prec;
+  if (my_prec <= HOST_PREC_NONE) return;
+
+  const int k_bytes = host_plane_bytes(host_k_prec);
+  const int slot_bytes = k_bytes + host_plane_bytes(host_v_prec);
+  const int half_rot = rotary_dim >> 1;
+
+  for (int m = static_cast<int>(blockIdx.x); m < M; m += static_cast<int>(gridDim.x)) {
+    const int64_t slot = SLOT_I64
+        ? reinterpret_cast<const int64_t*>(slots_ptr)[m]
+        : static_cast<int64_t>(reinterpret_cast<const int32_t*>(slots_ptr)[m]);
+    if (slot < 0) continue;
+    const int64_t phys_blk = slot / block_size;
+    if (phys_blk >= num_phys_blocks) continue;
+
+    const __half* row = raw_qkv + static_cast<int64_t>(m) * qkv_stride0;
+    if (warp == 0) {
+      const __half* k_src = row + H_q * 512 + lane * 8;
+      float f[8];
+      float sq = 0.0f;
+#pragma unroll
+      for (int e = 0; e < 8; e++) {
+        const float v = __half2float(k_src[e]);
+        f[e] = v;
+        sq = fmaf(v, v, sq);
+      }
+#pragma unroll
+      for (int sh = 16; sh >= 1; sh >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, sh);
+      const float inv_rms = rsqrtf(sq * (1.0f / 256.0f) + eps);
+#pragma unroll
+      for (int e = 0; e < 8; e++) {
+        const int d = lane * 8 + e;
+        const float wv = 1.0f + __half2float(__ldg(k_norm_w + d));
+        sm_k[d] = __half2float(__float2half(f[e] * inv_rms * wv));
+      }
+      __syncwarp();
+
+      int64_t pos = POS_I64
+          ? reinterpret_cast<const int64_t*>(pos_ptr)[m]
+          : static_cast<int64_t>(reinterpret_cast<const int32_t*>(pos_ptr)[m]);
+      if (pos < 0) pos = 0;
+      if (pos >= max_pos) pos = max_pos - 1;
+
+      float k_rot[8];
+#pragma unroll
+      for (int e = 0; e < 8; e++) {
+        const int d = lane * 8 + e;
+        float out_v = sm_k[d];
+        if (d < half_rot) {
+          const float c = load_cos_sin_elem<CS_FP32>(cos_sin_cache, pos, rotary_dim, d);
+          const float s = load_cos_sin_elem<CS_FP32>(cos_sin_cache, pos, rotary_dim, half_rot + d);
+          out_v = sm_k[d] * c - sm_k[d + half_rot] * s;
+        } else if (d < rotary_dim) {
+          const int i = d - half_rot;
+          const float c = load_cos_sin_elem<CS_FP32>(cos_sin_cache, pos, rotary_dim, i);
+          const float s = load_cos_sin_elem<CS_FP32>(cos_sin_cache, pos, rotary_dim, half_rot + i);
+          out_v = sm_k[d] * c + sm_k[i] * s;
+        }
+        k_rot[e] = __half2float(__float2half(out_v));
+      }
+      uint8_t* hk_dst = host_slab + slot * slot_bytes;
+      if (host_k_prec == HOST_PREC_FP16) {
+        store_host_plane_f32<HOST_PREC_FP16>(k_rot, hk_dst, lane);
+      } else if (host_k_prec == HOST_PREC_INT8) {
+        store_host_plane_f32<HOST_PREC_INT8>(k_rot, hk_dst, lane);
+      }
+    } else {
+      const __half* v_src = row + H_q * 512 + HD + lane * 8;
+      uint8_t* hv_dst = host_slab + slot * slot_bytes + k_bytes;
+      if (host_v_prec == HOST_PREC_FP16) {
+        if ((reinterpret_cast<uintptr_t>(v_src) & 15u) == 0u) {
+          *reinterpret_cast<uint4*>(hv_dst + lane * 16) = ldg16(v_src);
+        } else {
+          __half2 h2[4];
+#pragma unroll
+          for (int e = 0; e < 4; e++) h2[e] = __halves2half2(v_src[2 * e], v_src[2 * e + 1]);
+          *reinterpret_cast<uint4*>(hv_dst + lane * 16) = *reinterpret_cast<const uint4*>(h2);
+        }
+      } else if (host_v_prec == HOST_PREC_INT8) {
+        float vf[8];
+#pragma unroll
+        for (int e = 0; e < 8; e++) vf[e] = __half2float(v_src[e]);
+        store_host_plane_f32<HOST_PREC_INT8>(vf, hv_dst, lane);
+      }
+    }
+  }
+}
+
 __device__ __forceinline__ void plan_try_install_block(
     int pb,
     bool need_copy,
@@ -2743,6 +2925,165 @@ void q4s_nvfp4_prep_write(
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_nvfp4_prep_write: kernel launch failed");
 }
 
+void q4s_nvfp4_host_slab_write(
+    torch::Tensor k_fp16,
+    torch::Tensor v_fp16,
+    torch::Tensor slot_mapping,
+    torch::Tensor host_kv16,
+    int64_t block_size,
+    int64_t num_phys_blocks,
+    int64_t host_k_prec,
+    int64_t host_v_prec,
+    int64_t max_ctas = 8,
+    int64_t smem_bytes = 0) {
+  const int64_t M = slot_mapping.size(0);
+  if (M == 0 || host_kv16.numel() == 0) return;
+  if (host_k_prec <= HOST_PREC_NONE && host_v_prec <= HOST_PREC_NONE) return;
+
+  TORCH_CHECK(k_fp16.is_cuda() && k_fp16.dtype() == torch::kHalf && k_fp16.size(0) >= M &&
+                  k_fp16.size(-1) == HD && k_fp16.stride(-1) == 1,
+              "q4s_nvfp4_host_slab_write: invalid k_fp16");
+  TORCH_CHECK(v_fp16.is_cuda() && v_fp16.dtype() == torch::kHalf && v_fp16.size(0) >= M &&
+                  v_fp16.size(-1) == HD && v_fp16.stride(-1) == 1,
+              "q4s_nvfp4_host_slab_write: invalid v_fp16");
+  TORCH_CHECK(slot_mapping.is_cuda() && slot_mapping.is_contiguous() && slot_mapping.dim() == 1 &&
+                  (slot_mapping.dtype() == torch::kInt64 || slot_mapping.dtype() == torch::kInt32),
+              "q4s_nvfp4_host_slab_write: invalid slot_mapping");
+
+  const at::cuda::CUDAGuard guard(k_fp16.device());
+  const cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const bool slot_i64 = (slot_mapping.dtype() == torch::kInt64);
+  unsigned blocks = static_cast<unsigned>(M);
+  if (max_ctas > 0 && blocks > static_cast<unsigned>(max_ctas)) {
+    blocks = static_cast<unsigned>(max_ctas);
+  }
+  const int dyn_smem = (smem_bytes > 0)
+      ? static_cast<int>(std::min<int64_t>(smem_bytes, kMaxAuxDynSmem))
+      : 0;
+
+  const auto* k_p = reinterpret_cast<const __half*>(k_fp16.data_ptr<at::Half>());
+  const auto* v_p = reinterpret_cast<const __half*>(v_fp16.data_ptr<at::Half>());
+  if (slot_i64) {
+    ensure_qsa_dyn_smem_optin<k_q4s_host_slab_write_kv<true>>(dyn_smem);
+    k_q4s_host_slab_write_kv<true><<<blocks, 64, dyn_smem, st>>>(
+        k_p, k_fp16.stride(0), v_p, v_fp16.stride(0), slot_mapping.data_ptr(),
+        host_kv16.data_ptr<uint8_t>(), static_cast<int>(host_k_prec), static_cast<int>(host_v_prec),
+        static_cast<int>(block_size), static_cast<int>(num_phys_blocks), static_cast<int>(M));
+  } else {
+    ensure_qsa_dyn_smem_optin<k_q4s_host_slab_write_kv<false>>(dyn_smem);
+    k_q4s_host_slab_write_kv<false><<<blocks, 64, dyn_smem, st>>>(
+        k_p, k_fp16.stride(0), v_p, v_fp16.stride(0), slot_mapping.data_ptr(),
+        host_kv16.data_ptr<uint8_t>(), static_cast<int>(host_k_prec), static_cast<int>(host_v_prec),
+        static_cast<int>(block_size), static_cast<int>(num_phys_blocks), static_cast<int>(M));
+  }
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_nvfp4_host_slab_write: kernel launch failed");
+}
+
+void q4s_nvfp4_host_slab_prep_write(
+    torch::Tensor raw_qkv,
+    torch::Tensor positions,
+    torch::Tensor cos_sin_cache,
+    torch::Tensor k_norm_w,
+    double eps,
+    int64_t H_q,
+    torch::Tensor slot_mapping,
+    torch::Tensor host_kv16,
+    int64_t block_size,
+    int64_t num_phys_blocks,
+    int64_t host_k_prec,
+    int64_t host_v_prec,
+    int64_t max_ctas = 8,
+    int64_t smem_bytes = 0) {
+  const int64_t M = raw_qkv.size(0);
+  if (M == 0 || host_kv16.numel() == 0) return;
+  if (host_k_prec <= HOST_PREC_NONE && host_v_prec <= HOST_PREC_NONE) return;
+
+  TORCH_CHECK(raw_qkv.is_cuda() && raw_qkv.dtype() == torch::kHalf && raw_qkv.dim() == 2 &&
+                  raw_qkv.stride(1) == 1 && raw_qkv.size(1) >= (H_q + 1) * 512,
+              "q4s_nvfp4_host_slab_prep_write: invalid raw_qkv");
+  TORCH_CHECK(positions.is_cuda() && positions.is_contiguous() && positions.dim() == 1 &&
+                  positions.size(0) >= M &&
+                  (positions.dtype() == torch::kInt64 || positions.dtype() == torch::kInt32),
+              "q4s_nvfp4_host_slab_prep_write: invalid positions");
+  TORCH_CHECK(slot_mapping.is_cuda() && slot_mapping.is_contiguous() && slot_mapping.dim() == 1 &&
+                  slot_mapping.size(0) >= M &&
+                  (slot_mapping.dtype() == torch::kInt64 || slot_mapping.dtype() == torch::kInt32),
+              "q4s_nvfp4_host_slab_prep_write: invalid slot_mapping");
+
+  const at::cuda::CUDAGuard guard(raw_qkv.device());
+  const cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const bool pos_i64 = (positions.dtype() == torch::kInt64);
+  const bool slot_i64 = (slot_mapping.dtype() == torch::kInt64);
+  const bool cs_fp32 = (cos_sin_cache.dtype() == torch::kFloat);
+  unsigned blocks = static_cast<unsigned>(M);
+  if (max_ctas > 0 && blocks > static_cast<unsigned>(max_ctas)) {
+    blocks = static_cast<unsigned>(max_ctas);
+  }
+  const int dyn_smem = (smem_bytes > 0)
+      ? static_cast<int>(std::min<int64_t>(smem_bytes, kMaxAuxDynSmem))
+      : 0;
+
+  const auto* qkv_p = reinterpret_cast<const __half*>(raw_qkv.data_ptr<at::Half>());
+  const auto* kw_p = reinterpret_cast<const __half*>(k_norm_w.data_ptr<at::Half>());
+  const int max_pos = static_cast<int>(cos_sin_cache.size(0));
+  const int rotary_dim = static_cast<int>(cos_sin_cache.size(1));
+
+#define LAUNCH_HPREP(PI64, SI64, CSF)                                                         \
+  do {                                                                                        \
+    ensure_qsa_dyn_smem_optin<k_q4s_host_slab_write_prep<PI64, SI64, CSF>>(dyn_smem);         \
+    k_q4s_host_slab_write_prep<PI64, SI64, CSF><<<blocks, 64, dyn_smem, st>>>(                \
+        qkv_p, raw_qkv.stride(0), positions.data_ptr(), cos_sin_cache.data_ptr(),             \
+        max_pos, rotary_dim, kw_p, static_cast<float>(eps), slot_mapping.data_ptr(),          \
+        host_kv16.data_ptr<uint8_t>(), static_cast<int>(host_k_prec),                         \
+        static_cast<int>(host_v_prec), static_cast<int>(H_q),                                 \
+        static_cast<int>(block_size), static_cast<int>(num_phys_blocks),                      \
+        static_cast<int>(M));                                                                 \
+  } while (0)
+
+  const int key = (pos_i64 ? 4 : 0) | (slot_i64 ? 2 : 0) | (cs_fp32 ? 1 : 0);
+  switch (key) {
+    case 0:  LAUNCH_HPREP(false, false, false); break;
+    case 1:  LAUNCH_HPREP(false, false, true);  break;
+    case 2:  LAUNCH_HPREP(false, true,  false); break;
+    case 3:  LAUNCH_HPREP(false, true,  true);  break;
+    case 4:  LAUNCH_HPREP(true,  false, false); break;
+    case 5:  LAUNCH_HPREP(true,  false, true);  break;
+    case 6:  LAUNCH_HPREP(true,  true,  false); break;
+    default: LAUNCH_HPREP(true,  true,  true);  break;
+  }
+#undef LAUNCH_HPREP
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_nvfp4_host_slab_prep_write: kernel launch failed");
+}
+
+void q4s_nvfp4_host_refine_prefetch(
+    torch::Tensor host_kv16,
+    torch::Tensor dedup_gpu_cache,
+    torch::Tensor dedup_uniq_idx,
+    torch::Tensor dedup_uniq_cnt,
+    int64_t slot_bytes,
+    int64_t prefetch_ctas = 16,
+    int64_t prefetch_smem = 0) {
+  if (host_kv16.numel() == 0 || slot_bytes <= 0) return;
+  const int max_unique = static_cast<int>(std::min<int64_t>(
+      dedup_uniq_idx.numel(), dedup_gpu_cache.numel() / slot_bytes));
+  if (max_unique <= 0) return;
+  const at::cuda::CUDAGuard guard(dedup_gpu_cache.device());
+  const cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const unsigned ctas = (prefetch_ctas > 0) ? static_cast<unsigned>(prefetch_ctas) : 256u;
+  const int dyn_smem = (prefetch_smem > 0)
+      ? static_cast<int>(std::min<int64_t>(prefetch_smem, kMaxAuxDynSmem))
+      : 0;
+  ensure_qsa_dyn_smem_optin<k_q4s_refine_prefetch_host>(dyn_smem);
+  k_q4s_refine_prefetch_host<<<ctas, 128u, dyn_smem, st>>>(
+      host_kv16.data_ptr<uint8_t>(),
+      dedup_gpu_cache.data_ptr<uint8_t>(),
+      dedup_uniq_idx.data_ptr<int>(),
+      dedup_uniq_cnt.data_ptr<int>(),
+      static_cast<int>(slot_bytes),
+      max_unique);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_nvfp4_host_refine_prefetch: kernel launch failed");
+}
+
 void q4s_nvfp4_ensure_blocks(
     c10::optional<torch::Tensor> slot_mapping,
     c10::optional<torch::Tensor> block_table,
@@ -3272,7 +3613,10 @@ void q4s_nvfp4_host_refine(
     c10::optional<torch::Tensor> dedup_uniq_idx = c10::nullopt,
     c10::optional<torch::Tensor> dedup_uniq_cnt = c10::nullopt,
     c10::optional<torch::Tensor> dedup_gpu_cache = c10::nullopt,
-    c10::optional<torch::Tensor> precomp_scores = c10::nullopt) {
+    c10::optional<torch::Tensor> precomp_scores = c10::nullopt,
+    int64_t prefetch_ctas = 256,
+    int64_t prefetch_smem = 0,
+    int64_t stage_mask = 7) {
   TORCH_CHECK(q_fp16.is_cuda() && q_fp16.dtype() == torch::kHalf && q_fp16.dim() == 3 &&
                   q_fp16.size(2) == HD && q_fp16.stride(2) == 1,
               "q4s_nvfp4_host_refine: q_fp16 must be CUDA [M, H_q, 256] fp16");
@@ -3378,11 +3722,16 @@ void q4s_nvfp4_host_refine(
       precomp_scores->dim() == 3 && precomp_scores->size(0) >= M && precomp_scores->size(2) == H_q &&
       (dense_short_context || precomp_scores->size(1) >= W);
 
+  const bool do_sieve = (stage_mask & 1) != 0;
+  const bool do_prefetch = (stage_mask & 2) != 0;
+  const bool do_apply = (stage_mask & 4) != 0;
+
   const int skey = (use_h8 ? 4 : 0) | (dense_short_context ? 2 : 0) | (has_map ? 1 : 0);
-  if (use_score_sieve) {
-    const int scores_w = static_cast<int>(precomp_scores->size(1));
-    const int s_fast = (M >= 32) ? 1 : ((M >= 16) ? 2 : 4);
-    const dim3 fgrid(static_cast<unsigned>(M), static_cast<unsigned>(s_fast));
+  if (do_sieve) {
+    if (use_score_sieve) {
+      const int scores_w = static_cast<int>(precomp_scores->size(1));
+      const int s_fast = (M >= 32) ? 1 : ((M >= 16) ? 2 : 4);
+      const dim3 fgrid(static_cast<unsigned>(M), static_cast<unsigned>(s_fast));
 
 #define LAUNCH_SCORE_SIEVE(HQ_T, DENSE_T, HMAP_T)                                             \
   k_q4s_score_sieve<HQ_T, DENSE_T, HMAP_T><<<fgrid, 256, 0, st>>>(                            \
@@ -3397,18 +3746,18 @@ void q4s_nvfp4_host_refine(
       block_size, blk_shift, blk_mask, num_phys_blocks, H_q, max_k,                           \
       static_cast<float>(eps_thresh))
 
-    switch (skey) {
-      case 0:  LAUNCH_SCORE_SIEVE(4, false, false); break;
-      case 1:  LAUNCH_SCORE_SIEVE(4, false, true);  break;
-      case 2:  LAUNCH_SCORE_SIEVE(4, true,  false); break;
-      case 3:  LAUNCH_SCORE_SIEVE(4, true,  true);  break;
-      case 4:  LAUNCH_SCORE_SIEVE(8, false, false); break;
-      case 5:  LAUNCH_SCORE_SIEVE(8, false, true);  break;
-      case 6:  LAUNCH_SCORE_SIEVE(8, true,  false); break;
-      default: LAUNCH_SCORE_SIEVE(8, true,  true);  break;
-    }
+      switch (skey) {
+        case 0:  LAUNCH_SCORE_SIEVE(4, false, false); break;
+        case 1:  LAUNCH_SCORE_SIEVE(4, false, true);  break;
+        case 2:  LAUNCH_SCORE_SIEVE(4, true,  false); break;
+        case 3:  LAUNCH_SCORE_SIEVE(4, true,  true);  break;
+        case 4:  LAUNCH_SCORE_SIEVE(8, false, false); break;
+        case 5:  LAUNCH_SCORE_SIEVE(8, false, true);  break;
+        case 6:  LAUNCH_SCORE_SIEVE(8, true,  false); break;
+        default: LAUNCH_SCORE_SIEVE(8, true,  true);  break;
+      }
 #undef LAUNCH_SCORE_SIEVE
-  } else {
+    } else {
 #define LAUNCH_SIEVE(HQ_T, DENSE_T, HMAP_T)                                                   \
   k_q4s_fp16v_sieve<HQ_T, DENSE_T, HMAP_T><<<sgrid, 128, 0, st>>>(                            \
       q_p, q_fp16.stride(0), q_fp16.stride(1),                                                \
@@ -3425,17 +3774,18 @@ void q4s_nvfp4_host_refine(
       block_size, blk_shift, blk_mask, num_phys_blocks, H_q, max_k,                           \
       static_cast<float>(scale_f32), static_cast<float>(eps_thresh))
 
-    switch (skey) {
-      case 0:  LAUNCH_SIEVE(4, false, false); break;
-      case 1:  LAUNCH_SIEVE(4, false, true);  break;
-      case 2:  LAUNCH_SIEVE(4, true,  false); break;
-      case 3:  LAUNCH_SIEVE(4, true,  true);  break;
-      case 4:  LAUNCH_SIEVE(8, false, false); break;
-      case 5:  LAUNCH_SIEVE(8, false, true);  break;
-      case 6:  LAUNCH_SIEVE(8, true,  false); break;
-      default: LAUNCH_SIEVE(8, true,  true);  break;
-    }
+      switch (skey) {
+        case 0:  LAUNCH_SIEVE(4, false, false); break;
+        case 1:  LAUNCH_SIEVE(4, false, true);  break;
+        case 2:  LAUNCH_SIEVE(4, true,  false); break;
+        case 3:  LAUNCH_SIEVE(4, true,  true);  break;
+        case 4:  LAUNCH_SIEVE(8, false, false); break;
+        case 5:  LAUNCH_SIEVE(8, false, true);  break;
+        case 6:  LAUNCH_SIEVE(8, true,  false); break;
+        default: LAUNCH_SIEVE(8, true,  true);  break;
+      }
 #undef LAUNCH_SIEVE
+    }
   }
 
   const bool use_dedup =
@@ -3466,27 +3816,37 @@ void q4s_nvfp4_host_refine(
     d_uniq_cnt = dedup_uniq_cnt->data_ptr<int>();
     d_gpu_cache = dedup_gpu_cache->data_ptr<uint8_t>();
 
-    k_q4s_refine_dedup_insert<<<static_cast<unsigned>(M), 128, 0, st>>>(
-        reinterpret_cast<int4*>(ref_meta.data_ptr<int>()),
-        ref_cnt.data_ptr<int>(),
-        d_ht_keys,
-        d_ht_vals,
-        d_uniq_idx,
-        d_uniq_cnt,
-        block_size,
-        max_k,
-        ht_size - 1,
-        max_unique);
+    if (do_sieve) {
+      k_q4s_refine_dedup_insert<<<static_cast<unsigned>(M), 128, 0, st>>>(
+          reinterpret_cast<int4*>(ref_meta.data_ptr<int>()),
+          ref_cnt.data_ptr<int>(),
+          d_ht_keys,
+          d_ht_vals,
+          d_uniq_idx,
+          d_uniq_cnt,
+          block_size,
+          max_k,
+          ht_size - 1,
+          max_unique);
+    }
 
-    k_q4s_refine_prefetch_host<<<256u, 128u, 0, st>>>(
-        host_kv16.data_ptr<uint8_t>(),
-        d_gpu_cache,
-        d_uniq_idx,
-        d_uniq_cnt,
-        slot_bytes_rt,
-        max_unique);
+    if (do_prefetch) {
+      const unsigned pf_ctas = (prefetch_ctas > 0) ? static_cast<unsigned>(prefetch_ctas) : 256u;
+      const int pf_smem = (prefetch_smem > 0)
+          ? static_cast<int>(std::min<int64_t>(prefetch_smem, kMaxAuxDynSmem))
+          : 0;
+      ensure_qsa_dyn_smem_optin<k_q4s_refine_prefetch_host>(pf_smem);
+      k_q4s_refine_prefetch_host<<<pf_ctas, 128u, pf_smem, st>>>(
+          host_kv16.data_ptr<uint8_t>(),
+          d_gpu_cache,
+          d_uniq_idx,
+          d_uniq_cnt,
+          slot_bytes_rt,
+          max_unique);
+    }
   }
 
+  if (do_apply) {
 #define LAUNCH_GA(HQ_T, REFK_T, HMAP_T, KP_T, VP_T)                                           \
   k_q4s_fp16v_gather_apply<HQ_T, REFK_T, HMAP_T, KP_T, VP_T>                                  \
       <<<static_cast<unsigned>(M), HQ_T * 32, 0, st>>>(                                       \
@@ -3526,14 +3886,15 @@ void q4s_nvfp4_host_refine(
     }                                                                                         \
   } while (0)
 
-  if (use_h8) DISPATCH_GA_PREC(8);
-  else        DISPATCH_GA_PREC(4);
+    if (use_h8) DISPATCH_GA_PREC(8);
+    else        DISPATCH_GA_PREC(4);
 #undef DISPATCH_GA_PREC
 #undef DISPATCH_GA_HM
 #undef LAUNCH_GA
 
-  if (use_dedup) {
-    k_q4s_refine_dedup_reset<<<64u, 128u, 0, st>>>(d_ht_keys, d_uniq_cnt, ht_size);
+    if (use_dedup) {
+      k_q4s_refine_dedup_reset<<<64u, 128u, 0, st>>>(d_ht_keys, d_uniq_cnt, ht_size);
+    }
   }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_nvfp4_host_refine: kernel launch failed");
 }
@@ -3707,5 +4068,51 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       pybind11::arg("dedup_uniq_idx") = c10::nullopt,
       pybind11::arg("dedup_uniq_cnt") = c10::nullopt,
       pybind11::arg("dedup_gpu_cache") = c10::nullopt,
-      pybind11::arg("precomp_scores") = c10::nullopt);
+      pybind11::arg("precomp_scores") = c10::nullopt,
+      pybind11::arg("prefetch_ctas") = 256,
+      pybind11::arg("prefetch_smem") = 0,
+      pybind11::arg("stage_mask") = 7);
+  m.def(
+      "q4s_nvfp4_host_slab_write",
+      &q4s_nvfp4_host_slab_write,
+      "Persistent SM-capped async Host-UVA INT8/FP16 slab write (prefill/kv_write overlap)",
+      pybind11::arg("k_fp16"),
+      pybind11::arg("v_fp16"),
+      pybind11::arg("slot_mapping"),
+      pybind11::arg("host_kv16"),
+      pybind11::arg("block_size"),
+      pybind11::arg("num_phys_blocks"),
+      pybind11::arg("host_k_prec"),
+      pybind11::arg("host_v_prec"),
+      pybind11::arg("max_ctas") = 8,
+      pybind11::arg("smem_bytes") = 0);
+  m.def(
+      "q4s_nvfp4_host_slab_prep_write",
+      &q4s_nvfp4_host_slab_prep_write,
+      "Persistent SM-capped async Host-UVA prep+write from raw_qkv (decode/verify CUDA-graph overlap)",
+      pybind11::arg("raw_qkv"),
+      pybind11::arg("positions"),
+      pybind11::arg("cos_sin_cache"),
+      pybind11::arg("k_norm_w"),
+      pybind11::arg("eps"),
+      pybind11::arg("H_q"),
+      pybind11::arg("slot_mapping"),
+      pybind11::arg("host_kv16"),
+      pybind11::arg("block_size"),
+      pybind11::arg("num_phys_blocks"),
+      pybind11::arg("host_k_prec"),
+      pybind11::arg("host_v_prec"),
+      pybind11::arg("max_ctas") = 8,
+      pybind11::arg("smem_bytes") = 0);
+  m.def(
+      "q4s_nvfp4_host_refine_prefetch",
+      &q4s_nvfp4_host_refine_prefetch,
+      "SM-capped Host-UVA deduplicated KV prefetch kernel for pipelined Stage-A || Stage-B overlap",
+      pybind11::arg("host_kv16"),
+      pybind11::arg("dedup_gpu_cache"),
+      pybind11::arg("dedup_uniq_idx"),
+      pybind11::arg("dedup_uniq_cnt"),
+      pybind11::arg("slot_bytes"),
+      pybind11::arg("prefetch_ctas") = 16,
+      pybind11::arg("prefetch_smem") = 0);
 }

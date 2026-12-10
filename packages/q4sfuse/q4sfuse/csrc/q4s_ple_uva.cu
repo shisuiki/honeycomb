@@ -121,88 +121,102 @@ __device__ __forceinline__ int64_t load_index(const IndexT* ids, int row) {
 }
 
 // ============================================================================
-// Mode 0: BF16 (256 B/row) -> FP16 (4 warps/CTA = 4 rows/CTA, 0 SMEM, 0 spills)
+// Mode 0: BF16 (256 B/row) -> FP16 (4 warps/CTA = 4 rows/iter, 0 spills)
+// Supports optional mask_ptr (skips out-of-shard PCIe reads -> writes 0) and
+// persistent grid-stride SM-capped launches (e.g. 4..8 CTAs on aux UVA stream).
 // ============================================================================
 template <typename IndexT>
 __global__ __launch_bounds__(128, 8) void ple_uva_gather_bf16_kernel(
     const uint8_t* __restrict__ table_ptr,
     const IndexT* __restrict__ ids,
+    const uint8_t* __restrict__ mask_ptr,
     half* __restrict__ out,
     int num_rows) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row_idx = blockIdx.x * 4 + warp;
-    if (row_idx >= num_rows) return;
+    const int stride = static_cast<int>(gridDim.x) * 4;
 
-    const int64_t local_id = load_index(ids, row_idx);
-    // 256 bytes = 32 x uint2 (100% coalesced 256B load across warp)
-    const uint2* src = reinterpret_cast<const uint2*>(table_ptr + local_id * kBf16RowBytes);
-    const uint2 raw = src[lane];
+    for (int row_idx = static_cast<int>(blockIdx.x) * 4 + warp; row_idx < num_rows; row_idx += stride) {
+        uint2* dst = reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_idx) * kDim);
+        if (mask_ptr != nullptr && mask_ptr[row_idx] != 0u) {
+            dst[lane] = make_uint2(0u, 0u);
+            continue;
+        }
+        const int64_t local_id = load_index(ids, row_idx);
+        // 256 bytes = 32 x uint2 (100% coalesced 256B load across warp)
+        const uint2* src = reinterpret_cast<const uint2*>(table_ptr + local_id * kBf16RowBytes);
+        const uint2 raw = src[lane];
 
-    const float v0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
-    const float v1 = __uint_as_float((raw.x >> 16) << 16);
-    const float v2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
-    const float v3 = __uint_as_float((raw.y >> 16) << 16);
+        const float v0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+        const float v1 = __uint_as_float((raw.x >> 16) << 16);
+        const float v2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+        const float v3 = __uint_as_float((raw.y >> 16) << 16);
 
-    const half2 h01 = __floats2half2_rn(v0, v1);
-    const half2 h23 = __floats2half2_rn(v2, v3);
+        const half2 h01 = __floats2half2_rn(v0, v1);
+        const half2 h23 = __floats2half2_rn(v2, v3);
 
-    uint2* dst = reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_idx) * kDim);
-    uint2 packed_out;
-    packed_out.x = *reinterpret_cast<const uint32_t*>(&h01);
-    packed_out.y = *reinterpret_cast<const uint32_t*>(&h23);
-    dst[lane] = packed_out;
+        uint2 packed_out;
+        packed_out.x = *reinterpret_cast<const uint32_t*>(&h01);
+        packed_out.y = *reinterpret_cast<const uint32_t*>(&h23);
+        dst[lane] = packed_out;
+    }
 }
 
 // ============================================================================
 // Mode 1: FP8_G32 (136 B/row: [4x fp16 scale (8B), 128x E4M3FN (128B)]) -> FP16
-// 100% coalesced 8B + 128B UVA reads, 0 SMEM, 0 spills!
+// 100% coalesced 8B + 128B UVA reads, 0 spills, mask skip + persistent SM cap!
 // ============================================================================
 template <typename IndexT>
 __global__ __launch_bounds__(128, 8) void ple_uva_gather_fp8_g32_kernel(
     const uint8_t* __restrict__ table_ptr,
     const IndexT* __restrict__ ids,
+    const uint8_t* __restrict__ mask_ptr,
     half* __restrict__ out,
     int num_rows) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row_idx = blockIdx.x * 4 + warp;
-    if (row_idx >= num_rows) return;
-
-    const int64_t local_id = load_index(ids, row_idx);
-    const uint8_t* row_ptr = table_ptr + local_id * kFp8RowBytes;
-
-    // Every row starts on an 8-byte boundary (136 = 17 * 8).
-    // Lane 0 loads all 4 half scales (8B) and broadcasts via warp shuffle.
-    uint32_t sc_lo = 0u, sc_hi = 0u;
-    if (lane == 0) {
-        const uint2 sc2 = *reinterpret_cast<const uint2*>(row_ptr);
-        sc_lo = sc2.x;
-        sc_hi = sc2.y;
-    }
-    sc_lo = __shfl_sync(0xFFFFFFFFu, sc_lo, 0);
-    sc_hi = __shfl_sync(0xFFFFFFFFu, sc_hi, 0);
-
     const int grp = lane >> 3;  // 0, 1, 2, 3 (each lane handles 4 contiguous elems inside group)
-    const uint32_t sc_pair = (grp < 2) ? sc_lo : sc_hi;
-    const uint16_t sc_u16 = static_cast<uint16_t>((grp & 1) ? (sc_pair >> 16) : (sc_pair & 0xFFFFu));
-    const float sc = __half2float(__ushort_as_half(sc_u16));
+    const int stride = static_cast<int>(gridDim.x) * 4;
 
-    // Coalesced 128-byte load of all 128 FP8 bytes across the 32 warp lanes (row_ptr + 8 is 8B aligned).
-    const uint32_t q4 = reinterpret_cast<const uint32_t*>(row_ptr + 8)[lane];
-    const float v0 = kFp8E4M3FnLut[q4 & 0xFFu] * sc;
-    const float v1 = kFp8E4M3FnLut[(q4 >> 8) & 0xFFu] * sc;
-    const float v2 = kFp8E4M3FnLut[(q4 >> 16) & 0xFFu] * sc;
-    const float v3 = kFp8E4M3FnLut[(q4 >> 24) & 0xFFu] * sc;
+    for (int row_idx = static_cast<int>(blockIdx.x) * 4 + warp; row_idx < num_rows; row_idx += stride) {
+        uint2* dst = reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_idx) * kDim);
+        if (mask_ptr != nullptr && mask_ptr[row_idx] != 0u) {
+            dst[lane] = make_uint2(0u, 0u);
+            continue;
+        }
+        const int64_t local_id = load_index(ids, row_idx);
+        const uint8_t* row_ptr = table_ptr + local_id * kFp8RowBytes;
 
-    const half2 h01 = __floats2half2_rn(v0, v1);
-    const half2 h23 = __floats2half2_rn(v2, v3);
+        // Every row starts on an 8-byte boundary (136 = 17 * 8).
+        // Lane 0 loads all 4 half scales (8B) and broadcasts via warp shuffle.
+        uint32_t sc_lo = 0u, sc_hi = 0u;
+        if (lane == 0) {
+            const uint2 sc2 = *reinterpret_cast<const uint2*>(row_ptr);
+            sc_lo = sc2.x;
+            sc_hi = sc2.y;
+        }
+        sc_lo = __shfl_sync(0xFFFFFFFFu, sc_lo, 0);
+        sc_hi = __shfl_sync(0xFFFFFFFFu, sc_hi, 0);
 
-    uint2* dst = reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_idx) * kDim);
-    uint2 packed_out;
-    packed_out.x = *reinterpret_cast<const uint32_t*>(&h01);
-    packed_out.y = *reinterpret_cast<const uint32_t*>(&h23);
-    dst[lane] = packed_out;
+        const uint32_t sc_pair = (grp < 2) ? sc_lo : sc_hi;
+        const uint16_t sc_u16 = static_cast<uint16_t>((grp & 1) ? (sc_pair >> 16) : (sc_pair & 0xFFFFu));
+        const float sc = __half2float(__ushort_as_half(sc_u16));
+
+        // Coalesced 128-byte load of all 128 FP8 bytes across the 32 warp lanes (row_ptr + 8 is 8B aligned).
+        const uint32_t q4 = reinterpret_cast<const uint32_t*>(row_ptr + 8)[lane];
+        const float v0 = kFp8E4M3FnLut[q4 & 0xFFu] * sc;
+        const float v1 = kFp8E4M3FnLut[(q4 >> 8) & 0xFFu] * sc;
+        const float v2 = kFp8E4M3FnLut[(q4 >> 16) & 0xFFu] * sc;
+        const float v3 = kFp8E4M3FnLut[(q4 >> 24) & 0xFFu] * sc;
+
+        const half2 h01 = __floats2half2_rn(v0, v1);
+        const half2 h23 = __floats2half2_rn(v2, v3);
+
+        uint2 packed_out;
+        packed_out.x = *reinterpret_cast<const uint32_t*>(&h01);
+        packed_out.y = *reinterpret_cast<const uint32_t*>(&h23);
+        dst[lane] = packed_out;
+    }
 }
 
 // ============================================================================
@@ -213,45 +227,49 @@ template <typename IndexT>
 __global__ __launch_bounds__(128, 8) void ple_uva_gather_q8_0_kernel(
     const uint8_t* __restrict__ table_ptr,
     const IndexT* __restrict__ ids,
+    const uint8_t* __restrict__ mask_ptr,
     half* __restrict__ out,
     int num_rows) {
     __shared__ uint32_t smem[4][36];
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row_idx = blockIdx.x * 4 + warp;
-    if (row_idx >= num_rows) return;
-
-    const int64_t local_id = load_index(ids, row_idx);
-    // 136 bytes = 34 x uint32_t; row_ptr is 8-byte aligned (136 = 17 * 8).
-    const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(table_ptr + local_id * kQ8RowBytes);
-    smem[warp][lane] = src_u32[lane];
-    if (lane < 2) {
-        smem[warp][32 + lane] = src_u32[32 + lane];
-    }
-    __syncwarp();
-
-    const uint8_t* s8 = reinterpret_cast<const uint8_t*>(smem[warp]);
     const int grp = lane >> 3;          // 0..3
     const int off = (lane & 7) * 4;     // 0, 4, ..., 28
-    const uint8_t* blk = s8 + grp * 34;
+    const uint8_t* blk = reinterpret_cast<const uint8_t*>(smem[warp]) + grp * 34;
+    const int stride = static_cast<int>(gridDim.x) * 4;
 
-    const uint16_t d_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
-    const float d = __half2float(__ushort_as_half(d_bits));
+    for (int row_idx = static_cast<int>(blockIdx.x) * 4 + warp; row_idx < num_rows; row_idx += stride) {
+        uint2* dst = reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_idx) * kDim);
+        if (mask_ptr != nullptr && mask_ptr[row_idx] != 0u) {
+            dst[lane] = make_uint2(0u, 0u);
+            continue;
+        }
+        const int64_t local_id = load_index(ids, row_idx);
+        // 136 bytes = 34 x uint32_t; row_ptr is 8-byte aligned (136 = 17 * 8).
+        const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(table_ptr + local_id * kQ8RowBytes);
+        smem[warp][lane] = src_u32[lane];
+        if (lane < 2) {
+            smem[warp][32 + lane] = src_u32[32 + lane];
+        }
+        __syncwarp();
 
-    const float v0 = static_cast<float>(static_cast<int8_t>(blk[2 + off + 0])) * d;
-    const float v1 = static_cast<float>(static_cast<int8_t>(blk[2 + off + 1])) * d;
-    const float v2 = static_cast<float>(static_cast<int8_t>(blk[2 + off + 2])) * d;
-    const float v3 = static_cast<float>(static_cast<int8_t>(blk[2 + off + 3])) * d;
+        const uint16_t d_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+        const float d = __half2float(__ushort_as_half(d_bits));
 
-    const half2 h01 = __floats2half2_rn(v0, v1);
-    const half2 h23 = __floats2half2_rn(v2, v3);
+        const float v0 = static_cast<float>(static_cast<int8_t>(blk[2 + off + 0])) * d;
+        const float v1 = static_cast<float>(static_cast<int8_t>(blk[2 + off + 1])) * d;
+        const float v2 = static_cast<float>(static_cast<int8_t>(blk[2 + off + 2])) * d;
+        const float v3 = static_cast<float>(static_cast<int8_t>(blk[2 + off + 3])) * d;
 
-    uint2* dst = reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_idx) * kDim);
-    uint2 packed_out;
-    packed_out.x = *reinterpret_cast<const uint32_t*>(&h01);
-    packed_out.y = *reinterpret_cast<const uint32_t*>(&h23);
-    dst[lane] = packed_out;
+        const half2 h01 = __floats2half2_rn(v0, v1);
+        const half2 h23 = __floats2half2_rn(v2, v3);
+
+        uint2 packed_out;
+        packed_out.x = *reinterpret_cast<const uint32_t*>(&h01);
+        packed_out.y = *reinterpret_cast<const uint32_t*>(&h23);
+        dst[lane] = packed_out;
+    }
 }
 
 // ============================================================================
@@ -335,24 +353,96 @@ __global__ __launch_bounds__(128, 8) void quantize_bf16_to_q8_0_kernel(
     blk[2 + lane] = static_cast<uint8_t>(static_cast<int8_t>(q));
 }
 
+constexpr int kMaxOptInDynSmem = 53248;  // 52 KiB (> 96 KiB / 2 on sm_70 -> 1 CTA/SM exclusivity)
+
+template <auto KernelFn>
+inline void ensure_dyn_smem_optin(int smem_bytes) {
+    if (smem_bytes <= 49152) return;
+    static int s_configured = 0;
+    if (s_configured < smem_bytes) {
+        cudaError_t err = cudaFuncSetAttribute(
+            KernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+        TORCH_CHECK(err == cudaSuccess, "q4s_ple_uva: cudaFuncSetAttribute failed: ", cudaGetErrorString(err));
+        s_configured = smem_bytes;
+    }
+}
+
 template <typename IndexT>
 void launch_gather_typed(
     int64_t weight_ptr_i64,
     const IndexT* ids_ptr,
+    const uint8_t* mask_ptr,
     half* out_ptr,
     int num_rows,
     int mode,
+    int max_ctas,
+    int smem_bytes,
     cudaStream_t stream) {
     const uint8_t* table_ptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(weight_ptr_i64));
-    const int blocks = (num_rows + 3) / 4;
+    int blocks = (num_rows + 3) / 4;
+    if (max_ctas > 0 && blocks > max_ctas) {
+        blocks = max_ctas;
+    }
+    const int dyn_smem = (smem_bytes > 0) ? (smem_bytes > kMaxOptInDynSmem ? kMaxOptInDynSmem : smem_bytes) : 0;
     if (mode == 0) {
-        ple_uva_gather_bf16_kernel<IndexT><<<blocks, 128, 0, stream>>>(table_ptr, ids_ptr, out_ptr, num_rows);
+        ensure_dyn_smem_optin<ple_uva_gather_bf16_kernel<IndexT>>(dyn_smem);
+        ple_uva_gather_bf16_kernel<IndexT><<<blocks, 128, dyn_smem, stream>>>(
+            table_ptr, ids_ptr, mask_ptr, out_ptr, num_rows);
     } else if (mode == 1) {
-        ple_uva_gather_fp8_g32_kernel<IndexT><<<blocks, 128, 0, stream>>>(table_ptr, ids_ptr, out_ptr, num_rows);
+        ensure_dyn_smem_optin<ple_uva_gather_fp8_g32_kernel<IndexT>>(dyn_smem);
+        ple_uva_gather_fp8_g32_kernel<IndexT><<<blocks, 128, dyn_smem, stream>>>(
+            table_ptr, ids_ptr, mask_ptr, out_ptr, num_rows);
     } else if (mode == 2) {
-        ple_uva_gather_q8_0_kernel<IndexT><<<blocks, 128, 0, stream>>>(table_ptr, ids_ptr, out_ptr, num_rows);
+        ensure_dyn_smem_optin<ple_uva_gather_q8_0_kernel<IndexT>>(dyn_smem);
+        ple_uva_gather_q8_0_kernel<IndexT><<<blocks, 128, dyn_smem, stream>>>(
+            table_ptr, ids_ptr, mask_ptr, out_ptr, num_rows);
     } else {
         TORCH_CHECK(false, "q4s_ple_uva_gather: unsupported mode=", mode, " (expected 0=bf16, 1=fp8_g32, 2=q8_0)");
+    }
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_ple_uva_gather: kernel launch failed");
+}
+
+void ple_uva_gather_ex(
+    int64_t weight_ptr,
+    torch::Tensor ids,
+    torch::Tensor out,
+    int64_t mode,
+    c10::optional<torch::Tensor> mask_opt = c10::nullopt,
+    int64_t max_ctas = 0,
+    int64_t smem_bytes = 0) {
+    TORCH_CHECK(ids.is_cuda() && out.is_cuda(), "ids and out must be CUDA tensors");
+    TORCH_CHECK(ids.is_contiguous() && out.is_contiguous(), "ids and out must be contiguous");
+    TORCH_CHECK(out.scalar_type() == torch::kFloat16, "out must be float16");
+    const int64_t num_rows = ids.numel();
+    if (num_rows == 0) return;
+    TORCH_CHECK(out.numel() == num_rows * kDim, "out shape mismatch for embedding_dim=128");
+
+    const uint8_t* mask_ptr = nullptr;
+    if (mask_opt.has_value() && mask_opt->defined()) {
+        TORCH_CHECK(mask_opt->is_cuda() && mask_opt->is_contiguous(), "mask must be contiguous CUDA tensor");
+        TORCH_CHECK(mask_opt->numel() == num_rows, "mask numel must match ids numel");
+        TORCH_CHECK(
+            mask_opt->scalar_type() == torch::kBool || mask_opt->scalar_type() == torch::kUInt8,
+            "mask must be bool or uint8");
+        mask_ptr = reinterpret_cast<const uint8_t*>(mask_opt->data_ptr());
+    }
+
+    at::cuda::CUDAGuard guard(out.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    half* out_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
+
+    if (ids.scalar_type() == torch::kInt64) {
+        launch_gather_typed<int64_t>(
+            weight_ptr, ids.data_ptr<int64_t>(), mask_ptr, out_ptr,
+            static_cast<int>(num_rows), static_cast<int>(mode),
+            static_cast<int>(max_ctas), static_cast<int>(smem_bytes), stream);
+    } else if (ids.scalar_type() == torch::kInt32) {
+        launch_gather_typed<int32_t>(
+            weight_ptr, ids.data_ptr<int32_t>(), mask_ptr, out_ptr,
+            static_cast<int>(num_rows), static_cast<int>(mode),
+            static_cast<int>(max_ctas), static_cast<int>(smem_bytes), stream);
+    } else {
+        TORCH_CHECK(false, "q4s_ple_uva_gather: ids must be int32 or int64");
     }
 }
 
@@ -361,24 +451,7 @@ void ple_uva_gather(
     torch::Tensor ids,
     torch::Tensor out,
     int64_t mode) {
-    TORCH_CHECK(ids.is_cuda() && out.is_cuda(), "ids and out must be CUDA tensors");
-    TORCH_CHECK(ids.is_contiguous() && out.is_contiguous(), "ids and out must be contiguous");
-    TORCH_CHECK(out.scalar_type() == torch::kFloat16, "out must be float16");
-    const int64_t num_rows = ids.numel();
-    if (num_rows == 0) return;
-    TORCH_CHECK(out.numel() == num_rows * kDim, "out shape mismatch for embedding_dim=128");
-
-    at::cuda::CUDAGuard guard(out.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    half* out_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
-
-    if (ids.scalar_type() == torch::kInt64) {
-        launch_gather_typed<int64_t>(weight_ptr, ids.data_ptr<int64_t>(), out_ptr, static_cast<int>(num_rows), static_cast<int>(mode), stream);
-    } else if (ids.scalar_type() == torch::kInt32) {
-        launch_gather_typed<int32_t>(weight_ptr, ids.data_ptr<int32_t>(), out_ptr, static_cast<int>(num_rows), static_cast<int>(mode), stream);
-    } else {
-        TORCH_CHECK(false, "q4s_ple_uva_gather: ids must be int32 or int64");
-    }
+    ple_uva_gather_ex(weight_ptr, ids, out, mode, c10::nullopt, 0, 0);
 }
 
 void quantize_bf16_to_fp8_g32(torch::Tensor src_i16, torch::Tensor dst_u8) {
@@ -433,6 +506,17 @@ std::vector<int64_t> kernel_info() {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("ple_uva_gather", &ple_uva_gather, "SM70 zero-spill UVA PLE gather (0=bf16, 1=fp8_g32, 2=q8_0)");
+    m.def(
+        "ple_uva_gather_ex",
+        &ple_uva_gather_ex,
+        "SM70 zero-spill UVA PLE gather with optional mask skip, persistent SM cap (max_ctas), and dynamic SMEM exclusivity",
+        pybind11::arg("weight_ptr"),
+        pybind11::arg("ids"),
+        pybind11::arg("out"),
+        pybind11::arg("mode"),
+        pybind11::arg("mask") = c10::nullopt,
+        pybind11::arg("max_ctas") = 0,
+        pybind11::arg("smem_bytes") = 0);
     m.def("quantize_bf16_to_fp8_g32", &quantize_bf16_to_fp8_g32, "Quantize [R, 128] BF16 -> [R, 136] FP8-g32");
     m.def("quantize_bf16_to_q8_0", &quantize_bf16_to_q8_0, "Quantize [R, 128] BF16 -> [R, 136] GGUF Q8_0");
     m.def("kernel_info", &kernel_info, "Return (regs, localBytes) for all 5 PLE kernels");

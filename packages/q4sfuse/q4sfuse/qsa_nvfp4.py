@@ -83,8 +83,10 @@ _SPLIT_WS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 # Shared selective Host-UVA FP16 V/KV refinement workspace per (device, num_heads, max_k):
 # (lse_buf [cap, H], ref_meta [cap, max_k, 4], ref_p [cap, max_k, H], ref_cnt [2*cap]) (~0.5 MiB/GPU).
 _REFINE_WS: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-_REFINE_DEDUP_WS: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_REFINE_DEDUP_WS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _REFINE_SCORES_WS: dict[tuple[int, int], torch.Tensor] = {}
+# Per-device persistent async Host-UVA stream + fork/join events (CUDA-graph safe, 0 runtime allocs).
+_UVA_ASYNC_STATE: dict[int, dict[str, Any]] = {}
 _REFINE_DEDUP_HT_SIZE = 32768
 _REFINE_DEDUP_MAX_UNIQUE = 6144
 _REFINE_SCORES_MAX_M = 128
@@ -399,6 +401,88 @@ def _refine_score_sieve_enabled() -> bool:
     )
 
 
+def uva_sm_split_enabled() -> bool:
+    """Master toggle for Volta SM-split async Host-UVA prefetch/writeback (default ON)."""
+    return (os.environ.get("Q4S_UVA_SM_SPLIT", "1") or "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def async_host_write_enabled() -> bool:
+    """Overlap Host-UVA INT8/FP16 KV slab writes on a 4-8 SM aux stream with QSA indexer + attn."""
+    raw = (os.environ.get("Q4S_QSA_ASYNC_HOST_WRITE", "") or "").strip().lower()
+    if raw:
+        return raw not in ("0", "false", "no", "off")
+    return uva_sm_split_enabled()
+
+
+def pipe_refine_enabled() -> bool:
+    """Half-batch pipeline Stage-B Host-UVA prefetch on aux stream behind Stage-A NVFP4 attn."""
+    raw = (os.environ.get("Q4S_QSA_PIPE_REFINE", "0") or "0").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def qsa_aux_sms() -> int:
+    """Persistent CTA cap for async QSA Host-UVA write/prefetch stream (default 8 SMs)."""
+    raw = (os.environ.get("Q4S_QSA_AUX_SMS", "8") or "8").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 8
+
+
+def async_host_write_min_tokens() -> int:
+    """Min token count to split Host-UVA KV slab write onto aux SM-split stream (default 256: prefill)."""
+    raw = (os.environ.get("Q4S_QSA_ASYNC_WRITE_MIN_TOKENS", "256") or "256").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 256
+
+
+def uva_aux_smem_bytes() -> int:
+    """Dynamic SMEM per aux UVA CTA (default 53248 B = 52 KiB -> 1 CTA/SM Volta SM-splitting)."""
+    raw = (os.environ.get("Q4S_UVA_AUX_SMEM", "53248") or "53248").strip()
+    try:
+        return max(0, min(53248, int(raw)))
+    except ValueError:
+        return 53248
+
+
+def refine_prefetch_ctas() -> int:
+    """Grid CTA count for synchronous k_q4s_refine_prefetch_host (default 256)."""
+    raw = (os.environ.get("Q4S_REFINE_PREFETCH_CTAS", "256") or "256").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 256
+
+
+def _get_uva_async_state(device: torch.device) -> dict[str, Any] | None:
+    """Return persistent per-device aux UVA stream & events (None if uninitialized during capture)."""
+    idx = device.index if device.index is not None else 0
+    st = _UVA_ASYNC_STATE.get(idx)
+    if st is not None:
+        return st
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    with torch.cuda.device(device):
+        st = {
+            "stream": torch.cuda.Stream(device=device),
+            "ev_wr_start": torch.cuda.Event(),
+            "ev_wr_done": torch.cuda.Event(),
+            "ev_pf0_start": torch.cuda.Event(),
+            "ev_pf0_done": torch.cuda.Event(),
+            "ev_pf1_start": torch.cuda.Event(),
+            "ev_pf1_done": torch.cuda.Event(),
+        }
+    _UVA_ASYNC_STATE[idx] = st
+    return st
+
+
 def _get_refine_scores_workspace(
     device: torch.device,
     rows: int,
@@ -432,11 +516,13 @@ def _get_refine_scores_workspace(
 def _get_refine_dedup_workspace(
     device: torch.device,
     slot_bytes: int,
+    slot_id: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return shared per-device GPU-HBM deduplication scratch (~3.6 MiB for INT8/INT8, 0 per-layer VRAM)."""
     idx = device.index if device.index is not None else 0
+    key = (idx, int(slot_id))
     need_bytes = _REFINE_DEDUP_MAX_UNIQUE * max(16, int(slot_bytes))
-    ws = _REFINE_DEDUP_WS.get(idx)
+    ws = _REFINE_DEDUP_WS.get(key)
     if ws is not None and int(ws[4].numel()) >= need_bytes:
         return ws
     with torch.cuda.device(device):
@@ -447,7 +533,7 @@ def _get_refine_dedup_workspace(
         gpu_cache = torch.empty((need_bytes,), dtype=torch.uint8, device=device)
     new_ws = (ht_keys, ht_vals, uniq_idx, uniq_cnt, gpu_cache)
     if ws is None and not torch.cuda.is_current_stream_capturing():
-        _REFINE_DEDUP_WS[idx] = new_ws
+        _REFINE_DEDUP_WS[key] = new_ws
     return new_ws
 
 
@@ -552,6 +638,8 @@ class Q4SNvFp4LayerState:
     last_positions: torch.Tensor | None = None
     # Internal flag passed from `_run_qsa` into `host_kv_forward`
     _step_dense: bool = False
+    # Pending async Host-UVA slab write completion event (joined before Stage-B refine or layer exit)
+    _pending_host_write_ev: Any = None
 
     def vram_bytes(self) -> int:
         total = self.extra_vram_bytes()
@@ -629,6 +717,7 @@ class Q4SNvFp4LayerState:
         *,
         block_table: torch.Tensor | None = None,
         lengths: torch.Tensor | None = None,
+        skip_host_slab: bool = False,
     ) -> None:
         if slot_mapping.numel() == 0:
             return
@@ -646,10 +735,10 @@ class Q4SNvFp4LayerState:
             self.phys_to_gpu,
             self.host_nvfp4,
             self.host_gscale,
-            self.host_kv16,
-            self.host_kv16_planes,
-            self.host_k_prec,
-            self.host_v_prec,
+            None if skip_host_slab else self.host_kv16,
+            0 if skip_host_slab else self.host_kv16_planes,
+            HOST_PREC_NONE if skip_host_slab else self.host_k_prec,
+            HOST_PREC_NONE if skip_host_slab else self.host_v_prec,
         )
 
     def prep_write(
@@ -665,6 +754,7 @@ class Q4SNvFp4LayerState:
         *,
         block_table: torch.Tensor | None = None,
         lengths: torch.Tensor | None = None,
+        skip_host_slab: bool = False,
     ) -> None:
         if raw_qkv.shape[0] == 0:
             return
@@ -690,11 +780,101 @@ class Q4SNvFp4LayerState:
             self.phys_to_gpu,
             self.host_nvfp4,
             self.host_gscale,
-            self.host_kv16,
-            self.host_kv16_planes,
-            self.host_k_prec,
-            self.host_v_prec,
+            None if skip_host_slab else self.host_kv16,
+            0 if skip_host_slab else self.host_kv16_planes,
+            HOST_PREC_NONE if skip_host_slab else self.host_k_prec,
+            HOST_PREC_NONE if skip_host_slab else self.host_v_prec,
         )
+
+    def start_async_host_write_kv(
+        self,
+        k_fp16: torch.Tensor,
+        v_fp16: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> Any:
+        """Launch SM-capped Host-UVA slab write on persistent aux stream; returns ev_done or None."""
+        if (
+            slot_mapping.numel() == 0
+            or self.host_kv16 is None
+            or self.host_slot_bytes <= 0
+            or (self.host_k_prec <= HOST_PREC_NONE and self.host_v_prec <= HOST_PREC_NONE)
+        ):
+            return None
+        uva = _get_uva_async_state(k_fp16.device)
+        if uva is None:
+            return None
+        slots = slot_mapping if slot_mapping.is_contiguous() else slot_mapping.contiguous()
+        k_in = k_fp16 if k_fp16.stride(-1) == 1 else k_fp16.contiguous()
+        v_in = v_fp16 if v_fp16.stride(-1) == 1 else v_fp16.contiguous()
+        cur_st = torch.cuda.current_stream(k_fp16.device)
+        aux_st = uva["stream"]
+        uva["ev_wr_start"].record(cur_st)
+        with torch.cuda.stream(aux_st):
+            aux_st.wait_event(uva["ev_wr_start"])
+            nvfp4_ext().q4s_nvfp4_host_slab_write(
+                k_in,
+                v_in,
+                slots,
+                self.host_kv16,
+                int(self.block_size),
+                int(self.num_phys_blocks),
+                int(self.host_k_prec),
+                int(self.host_v_prec),
+                qsa_aux_sms(),
+                uva_aux_smem_bytes(),
+            )
+            uva["ev_wr_done"].record(aux_st)
+        return uva["ev_wr_done"]
+
+    def start_async_host_write_prep(
+        self,
+        raw_qkv: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        k_norm_w: torch.Tensor,
+        eps: float,
+        slot_mapping: torch.Tensor,
+    ) -> Any:
+        """Launch SM-capped Host-UVA prep+write on persistent aux stream (CUDA-graph safe)."""
+        if (
+            raw_qkv.shape[0] == 0
+            or self.host_kv16 is None
+            or self.host_slot_bytes <= 0
+            or (self.host_k_prec <= HOST_PREC_NONE and self.host_v_prec <= HOST_PREC_NONE)
+        ):
+            return None
+        uva = _get_uva_async_state(raw_qkv.device)
+        if uva is None:
+            return None
+        pos_c = positions if positions.is_contiguous() else positions.contiguous()
+        slots = slot_mapping if slot_mapping.is_contiguous() else slot_mapping.contiguous()
+        qkv_in = raw_qkv if raw_qkv.stride(1) == 1 else raw_qkv.contiguous()
+        cs = cos_sin_cache if cos_sin_cache.is_contiguous() else cos_sin_cache.contiguous()
+        kw = k_norm_w if k_norm_w.dtype == torch.float16 else k_norm_w.half()
+        kw_c = kw if kw.is_contiguous() else kw.contiguous()
+        cur_st = torch.cuda.current_stream(raw_qkv.device)
+        aux_st = uva["stream"]
+        uva["ev_wr_start"].record(cur_st)
+        with torch.cuda.stream(aux_st):
+            aux_st.wait_event(uva["ev_wr_start"])
+            nvfp4_ext().q4s_nvfp4_host_slab_prep_write(
+                qkv_in,
+                pos_c,
+                cs,
+                kw_c,
+                float(eps),
+                int(self.num_heads),
+                slots,
+                self.host_kv16,
+                int(self.block_size),
+                int(self.num_phys_blocks),
+                int(self.host_k_prec),
+                int(self.host_v_prec),
+                qsa_aux_sms(),
+                uva_aux_smem_bytes(),
+            )
+            uva["ev_wr_done"].record(aux_st)
+        return uva["ev_wr_done"]
 
     def attend(
         self,
@@ -758,6 +938,258 @@ class Q4SNvFp4LayerState:
         use_lse = lse if lse is not None else lse_ws[:m_rows]
         eff_w = _REFINE_SCORES_MAX_W if dense_short_context else (int(idx_c.shape[1]) if idx_c is not None else 0)
         scores_ws = _get_refine_scores_workspace(q_in.device, m_rows, eff_w, h_q)
+
+        # Optional half-batch pipelined Stage-A || Stage-B Host-UVA prefetch (`Q4S_QSA_PIPE_REFINE=1`):
+        # Overlaps half 0's SM-capped Host-UVA PCIe read on aux stream behind half 1's Stage-A NVFP4 attn,
+        # and half 1's Host-UVA PCIe read behind half 0's GPU gather-apply!
+        use_pipe = (
+            pipe_refine_enabled()
+            and m_rows >= 16
+            and _refine_dedup_enabled()
+            and (self.host_slot_bytes & 15) == 0
+        )
+        uva_pipe = _get_uva_async_state(q_in.device) if use_pipe else None
+        if use_pipe and uva_pipe is not None:
+            m0 = m_rows // 2
+            cur_st = torch.cuda.current_stream(q_in.device)
+            aux_st = uva_pipe["stream"]
+            dedup0 = _get_refine_dedup_workspace(q_in.device, self.host_slot_bytes, slot_id=0)
+            dedup1 = _get_refine_dedup_workspace(q_in.device, self.host_slot_bytes, slot_id=1)
+            pf_ctas = qsa_aux_sms()
+            pf_smem = uva_aux_smem_bytes()
+            ext = nvfp4_ext()
+
+            # 1) Half 0: Stage A (NVFP4 attn) + Sieve/DedupInsert
+            ext.q4s_nvfp4_qsa_attn(
+                q_in[:m0],
+                None if idx_c is None else idx_c[:m0],
+                bt_c,
+                req_c[:m0],
+                pos_c[:m0],
+                len_c,
+                self.kv_nvfp4,
+                self.kv_gscale,
+                out[:m0],
+                None,
+                use_lse[:m0],
+                float(scale),
+                bool(dense_short_context),
+                True,
+                part_o,
+                part_ml,
+                self.phys_to_gpu,
+                self.host_nvfp4,
+                self.host_gscale,
+                None if scores_ws is None else scores_ws[:m0],
+            )
+            ext.q4s_nvfp4_host_refine(
+                q_in[:m0],
+                None if idx_c is None else idx_c[:m0],
+                bt_c,
+                req_c[:m0],
+                pos_c[:m0],
+                len_c,
+                self.kv_nvfp4,
+                self.kv_gscale,
+                self.host_kv16,
+                self.host_kv16_planes,
+                use_lse[:m0],
+                out[:m0],
+                ref_meta[:m0],
+                ref_p[:m0],
+                ref_cnt[: 2 * m0],
+                self.host_refine_stats,
+                None if gate is None else gate[:m0],
+                float(scale),
+                float(self.host_refine_eps),
+                bool(dense_short_context),
+                bool(self.host_refine_k),
+                bool(lse is not None),
+                bool(lse_base2),
+                self.phys_to_gpu,
+                self.host_nvfp4,
+                self.host_gscale,
+                self.host_k_prec,
+                self.host_v_prec,
+                *dedup0,
+                None if scores_ws is None else scores_ws[:m0],
+                pf_ctas,
+                pf_smem,
+                1,  # sieve + dedup_insert only
+            )
+            # If async host slab write was in flight on aux_st, aux_st FIFO ordering guarantees
+            # it completes before Half-0's prefetch starts on aux_st (no premature cur_st stall!);
+            # ev_pf0_done transitively covers ev_wr_done once cur_st waits on ev_pf0_done below.
+            had_pending_wr = self._pending_host_write_ev is not None
+            self._pending_host_write_ev = None
+            del had_pending_wr
+
+            # 2) Fork Half-0 Host-UVA Prefetch on aux_st (4-8 SMs) || Half-1 Stage A + Sieve/Dedup on cur_st!
+            uva_pipe["ev_pf0_start"].record(cur_st)
+            with torch.cuda.stream(aux_st):
+                aux_st.wait_event(uva_pipe["ev_pf0_start"])
+                ext.q4s_nvfp4_host_refine_prefetch(
+                    self.host_kv16,
+                    dedup0[4],
+                    dedup0[2],
+                    dedup0[3],
+                    int(self.host_slot_bytes),
+                    pf_ctas,
+                    pf_smem,
+                )
+                uva_pipe["ev_pf0_done"].record(aux_st)
+
+            ext.q4s_nvfp4_qsa_attn(
+                q_in[m0:],
+                None if idx_c is None else idx_c[m0:],
+                bt_c,
+                req_c[m0:],
+                pos_c[m0:],
+                len_c,
+                self.kv_nvfp4,
+                self.kv_gscale,
+                out[m0:],
+                None,
+                use_lse[m0:],
+                float(scale),
+                bool(dense_short_context),
+                True,
+                part_o,
+                part_ml,
+                self.phys_to_gpu,
+                self.host_nvfp4,
+                self.host_gscale,
+                None if scores_ws is None else scores_ws[m0:],
+            )
+            ext.q4s_nvfp4_host_refine(
+                q_in[m0:],
+                None if idx_c is None else idx_c[m0:],
+                bt_c,
+                req_c[m0:],
+                pos_c[m0:],
+                len_c,
+                self.kv_nvfp4,
+                self.kv_gscale,
+                self.host_kv16,
+                self.host_kv16_planes,
+                use_lse[m0:],
+                out[m0:],
+                ref_meta[m0:m_rows],
+                ref_p[m0:m_rows],
+                ref_cnt[2 * m0 : 2 * m_rows],
+                self.host_refine_stats,
+                None if gate is None else gate[m0:],
+                float(scale),
+                float(self.host_refine_eps),
+                bool(dense_short_context),
+                bool(self.host_refine_k),
+                bool(lse is not None),
+                bool(lse_base2),
+                self.phys_to_gpu,
+                self.host_nvfp4,
+                self.host_gscale,
+                self.host_k_prec,
+                self.host_v_prec,
+                *dedup1,
+                None if scores_ws is None else scores_ws[m0:],
+                pf_ctas,
+                pf_smem,
+                1,  # sieve + dedup_insert only
+            )
+
+            # 3) Fork Half-1 Host-UVA Prefetch on aux_st || Join Half-0 & run Half-0 GatherApply on cur_st!
+            uva_pipe["ev_pf1_start"].record(cur_st)
+            with torch.cuda.stream(aux_st):
+                aux_st.wait_event(uva_pipe["ev_pf1_start"])
+                ext.q4s_nvfp4_host_refine_prefetch(
+                    self.host_kv16,
+                    dedup1[4],
+                    dedup1[2],
+                    dedup1[3],
+                    int(self.host_slot_bytes),
+                    pf_ctas,
+                    pf_smem,
+                )
+                uva_pipe["ev_pf1_done"].record(aux_st)
+
+            cur_st.wait_event(uva_pipe["ev_pf0_done"])
+            ext.q4s_nvfp4_host_refine(
+                q_in[:m0],
+                None if idx_c is None else idx_c[:m0],
+                bt_c,
+                req_c[:m0],
+                pos_c[:m0],
+                len_c,
+                self.kv_nvfp4,
+                self.kv_gscale,
+                self.host_kv16,
+                self.host_kv16_planes,
+                use_lse[:m0],
+                out[:m0],
+                ref_meta[:m0],
+                ref_p[:m0],
+                ref_cnt[: 2 * m0],
+                self.host_refine_stats,
+                None if gate is None else gate[:m0],
+                float(scale),
+                float(self.host_refine_eps),
+                bool(dense_short_context),
+                bool(self.host_refine_k),
+                bool(lse is not None),
+                bool(lse_base2),
+                self.phys_to_gpu,
+                self.host_nvfp4,
+                self.host_gscale,
+                self.host_k_prec,
+                self.host_v_prec,
+                *dedup0,
+                None if scores_ws is None else scores_ws[:m0],
+                pf_ctas,
+                pf_smem,
+                4,  # gather_apply + dedup_reset only
+            )
+
+            # 4) Join Half-1 Prefetch & run Half-1 GatherApply!
+            cur_st.wait_event(uva_pipe["ev_pf1_done"])
+            ext.q4s_nvfp4_host_refine(
+                q_in[m0:],
+                None if idx_c is None else idx_c[m0:],
+                bt_c,
+                req_c[m0:],
+                pos_c[m0:],
+                len_c,
+                self.kv_nvfp4,
+                self.kv_gscale,
+                self.host_kv16,
+                self.host_kv16_planes,
+                use_lse[m0:],
+                out[m0:],
+                ref_meta[m0:m_rows],
+                ref_p[m0:m_rows],
+                ref_cnt[2 * m0 : 2 * m_rows],
+                self.host_refine_stats,
+                None if gate is None else gate[m0:],
+                float(scale),
+                float(self.host_refine_eps),
+                bool(dense_short_context),
+                bool(self.host_refine_k),
+                bool(lse is not None),
+                bool(lse_base2),
+                self.phys_to_gpu,
+                self.host_nvfp4,
+                self.host_gscale,
+                self.host_k_prec,
+                self.host_v_prec,
+                *dedup1,
+                None if scores_ws is None else scores_ws[m0:],
+                pf_ctas,
+                pf_smem,
+                4,  # gather_apply + dedup_reset only
+            )
+            if lse is not None and not self.host_refine_k and not lse_base2:
+                lse[:m_rows].mul_(math.log(2.0))
+            return out
+
         # Stage A: emit ungated NVFP4 output + exact base-2 LSE (+ L2 score buffer to eliminate sieve K re-scan!).
         nvfp4_ext().q4s_nvfp4_qsa_attn(
             q_in,
@@ -781,10 +1213,14 @@ class Q4SNvFp4LayerState:
             self.host_gscale,
             scores_ws,
         )
+        # Join any in-flight async Host-UVA slab write right BEFORE Stage B reads `host_kv16`!
+        if self._pending_host_write_ev is not None:
+            torch.cuda.current_stream(q_in.device).wait_event(self._pending_host_write_ev)
+            self._pending_host_write_ev = None
         # Stage B: O(1) L2-score sieve + deduplicated Host-UVA INT8/FP16 V (or K+V) residual + gate!
         dedup_args: tuple[Any, ...] = (None, None, None, None, None)
         if m_rows >= 2 and _refine_dedup_enabled() and (self.host_slot_bytes & 15) == 0:
-            dedup_args = _get_refine_dedup_workspace(q_in.device, self.host_slot_bytes)
+            dedup_args = _get_refine_dedup_workspace(q_in.device, self.host_slot_bytes, slot_id=0)
         nvfp4_ext().q4s_nvfp4_host_refine(
             q_in,
             idx_c,
@@ -816,6 +1252,9 @@ class Q4SNvFp4LayerState:
             self.host_v_prec,
             *dedup_args,
             scores_ws,
+            refine_prefetch_ctas(),
+            0,
+            7,
         )
         if lse is not None and not self.host_refine_k and not lse_base2:
             lse[:m_rows].mul_(math.log(2.0))
@@ -1559,7 +1998,11 @@ def install() -> None:
                     h_eff,
                 )
             if _refine_dedup_enabled() and state.host_slot_bytes > 0 and (state.host_slot_bytes & 15) == 0:
-                _get_refine_dedup_workspace(kv_cache.device, state.host_slot_bytes)
+                _get_refine_dedup_workspace(kv_cache.device, state.host_slot_bytes, slot_id=0)
+                if pipe_refine_enabled():
+                    _get_refine_dedup_workspace(kv_cache.device, state.host_slot_bytes, slot_id=1)
+            if async_host_write_enabled() or pipe_refine_enabled():
+                _get_uva_async_state(kv_cache.device)
         if getattr(self, "qsa_dcp_sharded", False):
             _get_dcp_h8_buffers(kv_cache.device, max_cap)
 
@@ -1609,7 +2052,8 @@ def install() -> None:
                 )
             log.info(
                 "q4sfuse.qsa_nvfp4: enabled GPU-resident NVFP4 QSA KV (%s, %.1f MiB/layer "
-                "[extra=%.1f MiB/layer], native H=%d/H=8; host_refine=%s; tap_layers=%s; indexer_chunk64=%s)",
+                "[extra=%.1f MiB/layer], native H=%d/H=8; host_refine=%s; tap_layers=%s; "
+                "indexer_chunk64=%s; uva_sm_split=%s[async_wr=%s,pipe_ref=%s,aux_sms=%d,aux_smem=%d])",
                 mode_str,
                 per_layer_mib,
                 extra_mib,
@@ -1617,6 +2061,11 @@ def install() -> None:
                 href_str,
                 sorted(_tap_layers_set()),
                 chunk64_ok,
+                uva_sm_split_enabled(),
+                async_host_write_enabled(),
+                pipe_refine_enabled(),
+                qsa_aux_sms(),
+                uva_aux_smem_bytes(),
             )
 
     def _nvfp4_run_qsa(
@@ -1725,227 +2174,273 @@ def install() -> None:
                     dense_decode = True
             dense = dense_decode
 
-        selected = self.indexer(
-            hidden_states,
-            positions,
-            self.topk_indices_buffer[:num_tokens],
-            select=not dense,
-        )
-        if selected.shape != (num_tokens, self.indexer.output_width):
-            raise RuntimeError("QSA indexer returned an invalid selection shape")
-        selected = _sm70_dump_qwen_layer_tensor(
-            "qsa_selected_indices",
-            self.indexer.layer_id,
-            "qsa",
-            selected,
-        )
-        if (
-            not dense
-            and num_tokens > 0
-            and selected.data_ptr() != self.topk_indices_buffer.data_ptr()
-        ):
-            self.topk_indices_buffer[:num_tokens].copy_(selected)
-        recorder = self._round_cost_selection
-        if recorder is not None and not dense:
-            recorder.capture(
-                selected,
-                side_metadata.token_to_req[:num_tokens],
-                side_metadata.logical_positions[:num_tokens],
-            )
-
-        # Capture zero-copy GPU metadata + per-layer top-k indices for DFly2-KV.
-        tok_to_req = side_metadata.token_to_req[:num_tokens]
-        log_pos = side_metadata.logical_positions[:num_tokens]
-        state.record_step(
-            selected,
-            dense,
-            main_metadata.block_table,
-            side_metadata.seq_lens,
-            tok_to_req,
-            log_pos,
-            num_tokens,
-        )
-
-        # Write KV straight into GPU NVFP4 cache (skipping HostQSAKV D2H & sync_pending_d2h).
+        # Launch SM-capped async Host-UVA slab write BEFORE `self.indexer(...)` so PCIe writes
+        # overlap behind Indexer + GPU NVFP4 write + HMMA FlashAttn (prefill) or Stage-A NVFP4 attn
+        # (decode/verify FULL CUDA graphs)! Always joined inside `try/finally` before exit.
+        pending_host_ev: Any = None
+        slot_slice: torch.Tensor | None = None
+        pos_slice_cached: torch.Tensor | None = None
         if num_tokens > 0:
             slot_slice = main_metadata.slot_mapping[:num_tokens]
             if not slot_slice.is_contiguous():
                 slot_slice = slot_slice.contiguous()
-            if query.dim() == 2:
-                # Fused raw-QKV decode/graph path: GemmaRMSNorm + NeoX RoPE + NVFP4 KV write in 1 launch!
-                raw_qkv = query[:num_tokens]
-                prepared_q = raw_qkv.new_empty(
-                    (num_tokens, self.num_heads, self.head_dim)
-                )
-                text_positions = positions[0] if positions.dim() == 2 else positions
-                pos_slice = text_positions[:num_tokens]
-                if not pos_slice.is_contiguous():
-                    pos_slice = pos_slice.contiguous()
-                state.prep_write(
-                    raw_qkv,
-                    pos_slice,
-                    self.rotary_emb.cos_sin_cache,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    float(self.q_norm.variance_epsilon),
-                    prepared_q,
-                    slot_slice,
-                    block_table=main_metadata.block_table,
-                    lengths=side_metadata.seq_lens,
-                )
-                query = prepared_q
-            else:
-                state.write(
-                    key[:num_tokens],
-                    value[:num_tokens],
-                    slot_slice,
-                    block_table=main_metadata.block_table,
-                    lengths=side_metadata.seq_lens,
-                )
-
-        # Zero graph-padding tail rows; active rows are written completely below.
-        if num_tokens == 0:
-            output.zero_()
-            return
-
-        # v1.6.0 Device-KV HMMA Prefill Fast Path (`M > 64` & `max_query_len > 32`, eager):
-        # Transiently dequantize the `U` unique referenced NVFP4 blocks (`~45-120 us` for 32K)
-        # and invoke v1.6.0's native SM70 HMMA D=256 Page4 sparse or Flash-V100 dense causal prefill!
-        # Guard on `max_query_len > 32` so multi-req decode (`B=9..16, M=65..128, max_q<=16`) stays
-        # on native NVFP4 + HostRefine with ZERO `torch.unique` CPU syncs and ZERO 100-block dequant!
-        max_deq_blks = _prefill_dequant_max_tokens() // state.block_size
-        max_q_len = int(getattr(main_metadata, "max_query_len", 0) or 0)
-        if (
-            not self.host_kv_enabled
-            and num_tokens > 64
-            and (max_q_len == 0 or max_q_len > 32)
-            and not is_capturing
-            and max_deq_blks > 0
-            and self.kv_cache_dtype in ("auto", "float16")
-            and query.dtype == torch.float16
-        ):
-            bt_full = main_metadata.block_table
-            seq_lens = side_metadata.seq_lens
-            num_reqs = min(int(bt_full.shape[0]), int(seq_lens.shape[0]))
-            max_sl = int(getattr(main_metadata, "max_seq_len", 0) or 0)
-            n_cols = (
-                min(int(bt_full.shape[1]), (max_sl + state.block_size - 1) // state.block_size)
-                if max_sl > 0
-                else int(bt_full.shape[1])
-            )
-            if num_reqs > 0 and n_cols > 0:
-                uniq_blks: torch.Tensor | None = None
-                compact_bt: torch.Tensor | None = None
-                u_cnt = 0
-                if num_reqs == 1 and 1 <= n_cols <= max_deq_blks:
-                    # Single-request fast path: blocks within one sequence are already distinct ->
-                    # ZERO torch.unique, ZERO D2H sync, ZERO scatter!
-                    uniq_blks = bt_full[0, :n_cols]
-                    compact_bt = _get_arange_i32(bt_full.device, n_cols).unsqueeze(0)
-                    u_cnt = n_cols
+            if (
+                async_host_write_enabled()
+                and num_tokens >= async_host_write_min_tokens()
+                and state.direct_mode
+                and state.host_kv16 is not None
+                and state.host_slot_bytes > 0
+            ):
+                if query.dim() == 2:
+                    text_positions = positions[0] if positions.dim() == 2 else positions
+                    pos_slice_cached = text_positions[:num_tokens]
+                    if not pos_slice_cached.is_contiguous():
+                        pos_slice_cached = pos_slice_cached.contiguous()
+                    pending_host_ev = state.start_async_host_write_prep(
+                        query[:num_tokens],
+                        pos_slice_cached,
+                        self.rotary_emb.cos_sin_cache,
+                        self.k_norm.weight,
+                        float(self.q_norm.variance_epsilon),
+                        slot_slice,
+                    )
                 else:
-                    # Cache `(uniq_blks, compact_bt, u_cnt)` on `fc` across all 10 QSA layers in
-                    # this forward step (identical block_table & seq_lens -> 10x -> 1x torch.unique!).
-                    step_key = (
-                        int(bt_full.data_ptr()),
-                        int(seq_lens.data_ptr()),
-                        num_reqs,
-                        n_cols,
-                        max_sl,
-                        state.gpu_blocks,
-                        max_deq_blks,
+                    pending_host_ev = state.start_async_host_write_kv(
+                        key[:num_tokens],
+                        value[:num_tokens],
+                        slot_slice,
                     )
-                    step_cache = getattr(fc, "_q4s_qsa_uniq_blk_cache", None)
-                    if step_cache is not None and step_cache[0] == step_key:
-                        _, uniq_blks, compact_bt, u_cnt = step_cache
-                    else:
-                        bt_sub = bt_full[:num_reqs, :n_cols]
-                        req_blks = (seq_lens[:num_reqs] + (state.block_size - 1)) // state.block_size
-                        col_ids = _get_arange_i32(bt_sub.device, n_cols).unsqueeze(0)
-                        valid_mask = (
-                            (col_ids < req_blks.unsqueeze(1))
-                            & (bt_sub >= 0)
-                            & (bt_sub < state.gpu_blocks)
-                        )
-                        valid_vals = bt_sub[valid_mask]
-                        if valid_vals.numel() > 0:
-                            uniq_blks, inv = torch.unique(
-                                valid_vals, sorted=False, return_inverse=True
-                            )
-                            u_cnt = int(uniq_blks.numel())
-                            if 1 <= u_cnt <= max_deq_blks:
-                                compact_bt = torch.zeros(
-                                    (num_reqs, n_cols), dtype=torch.int32, device=bt_sub.device
-                                )
-                                compact_bt[valid_mask] = inv.to(torch.int32)
-                            else:
-                                uniq_blks = None
-                                compact_bt = None
-                        try:
-                            fc._q4s_qsa_uniq_blk_cache = (step_key, uniq_blks, compact_bt, u_cnt)
-                        except Exception:
-                            pass
+        state._pending_host_write_ev = pending_host_ev
 
-                if uniq_blks is not None and compact_bt is not None and 1 <= u_cnt <= max_deq_blks:
-                    tmp_kv = torch.empty(
-                        (u_cnt, 2, state.block_size, 1, 256),
-                        dtype=torch.float16,
-                        device=query.device,
-                    )
-                    state.dequant_blocks_fp16(
-                        uniq_blks if uniq_blks.dtype == torch.int32 else uniq_blks.to(torch.int32),
-                        tmp_kv,
-                    )
-                    compact_meta = copy.copy(main_metadata)
-                    compact_meta.block_table = compact_bt
-                    self.impl.forward_qsa(
-                        self,
-                        query,
-                        key,
-                        value,
-                        tmp_kv,
-                        compact_meta,
-                        output,
-                        token_to_req=side_metadata.token_to_req,
-                        output_gate=output_gate,
-                        query_positions=side_metadata.logical_positions,
-                        sequence_lengths=side_metadata.seq_lens,
-                        dense_short_context=False,
-                        dense_short_prefill=dense_prefill,
-                    )
-                    _sm70_dump_qwen_layer_tensor(
-                        "qsa_core_out",
-                        self.indexer.layer_id,
-                        "qsa",
-                        output[:num_tokens],
-                    )
-                    return
-
-        if num_tokens < output.shape[0]:
-            output[num_tokens:].zero_()
-
-        state._step_dense = dense
         try:
-            self.host_kv_forward(
-                query[:num_tokens],
+            selected = self.indexer(
+                hidden_states,
+                positions,
+                self.topk_indices_buffer[:num_tokens],
+                select=not dense,
+            )
+            if selected.shape != (num_tokens, self.indexer.output_width):
+                raise RuntimeError("QSA indexer returned an invalid selection shape")
+            selected = _sm70_dump_qwen_layer_tensor(
+                "qsa_selected_indices",
+                self.indexer.layer_id,
+                "qsa",
                 selected,
+            )
+            if (
+                not dense
+                and num_tokens > 0
+                and selected.data_ptr() != self.topk_indices_buffer.data_ptr()
+            ):
+                self.topk_indices_buffer[:num_tokens].copy_(selected)
+            recorder = self._round_cost_selection
+            if recorder is not None and not dense:
+                recorder.capture(
+                    selected,
+                    side_metadata.token_to_req[:num_tokens],
+                    side_metadata.logical_positions[:num_tokens],
+                )
+
+            # Capture zero-copy GPU metadata + per-layer top-k indices for DFly2-KV.
+            tok_to_req = side_metadata.token_to_req[:num_tokens]
+            log_pos = side_metadata.logical_positions[:num_tokens]
+            state.record_step(
+                selected,
+                dense,
                 main_metadata.block_table,
+                side_metadata.seq_lens,
                 tok_to_req,
                 log_pos,
-                side_metadata.seq_lens,
+                num_tokens,
+            )
+
+            # Write KV straight into GPU NVFP4 cache (skipping Host-UVA write on main stream if already
+            # running asynchronously on the SM-capped aux UVA stream!).
+            skip_h = pending_host_ev is not None
+            if num_tokens > 0:
+                assert slot_slice is not None
+                if query.dim() == 2:
+                    # Fused raw-QKV decode/graph path: GemmaRMSNorm + NeoX RoPE + GPU NVFP4 write!
+                    raw_qkv = query[:num_tokens]
+                    prepared_q = raw_qkv.new_empty(
+                        (num_tokens, self.num_heads, self.head_dim)
+                    )
+                    if pos_slice_cached is None:
+                        text_positions = positions[0] if positions.dim() == 2 else positions
+                        pos_slice_cached = text_positions[:num_tokens]
+                        if not pos_slice_cached.is_contiguous():
+                            pos_slice_cached = pos_slice_cached.contiguous()
+                    state.prep_write(
+                        raw_qkv,
+                        pos_slice_cached,
+                        self.rotary_emb.cos_sin_cache,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        float(self.q_norm.variance_epsilon),
+                        prepared_q,
+                        slot_slice,
+                        block_table=main_metadata.block_table,
+                        lengths=side_metadata.seq_lens,
+                        skip_host_slab=skip_h,
+                    )
+                    query = prepared_q
+                else:
+                    state.write(
+                        key[:num_tokens],
+                        value[:num_tokens],
+                        slot_slice,
+                        block_table=main_metadata.block_table,
+                        lengths=side_metadata.seq_lens,
+                        skip_host_slab=skip_h,
+                    )
+
+            # Zero graph-padding tail rows; active rows are written completely below.
+            if num_tokens == 0:
+                output.zero_()
+                return
+
+            # v1.6.0 Device-KV HMMA Prefill Fast Path (`M > 64` & `max_query_len > 32`, eager):
+            # Transiently dequantize the `U` unique referenced NVFP4 blocks (`~45-120 us` for 32K)
+            # and invoke v1.6.0's native SM70 HMMA D=256 Page4 sparse or Flash-V100 dense causal prefill!
+            # Guard on `max_query_len > 32` so multi-req decode (`B=9..16, M=65..128, max_q<=16`) stays
+            # on native NVFP4 + HostRefine with ZERO `torch.unique` CPU syncs and ZERO 100-block dequant!
+            max_deq_blks = _prefill_dequant_max_tokens() // state.block_size
+            max_q_len = int(getattr(main_metadata, "max_query_len", 0) or 0)
+            if (
+                not self.host_kv_enabled
+                and num_tokens > 64
+                and (max_q_len == 0 or max_q_len > 32)
+                and not is_capturing
+                and max_deq_blks > 0
+                and self.kv_cache_dtype in ("auto", "float16")
+                and query.dtype == torch.float16
+            ):
+                bt_full = main_metadata.block_table
+                seq_lens = side_metadata.seq_lens
+                num_reqs = min(int(bt_full.shape[0]), int(seq_lens.shape[0]))
+                max_sl = int(getattr(main_metadata, "max_seq_len", 0) or 0)
+                n_cols = (
+                    min(int(bt_full.shape[1]), (max_sl + state.block_size - 1) // state.block_size)
+                    if max_sl > 0
+                    else int(bt_full.shape[1])
+                )
+                if num_reqs > 0 and n_cols > 0:
+                    uniq_blks: torch.Tensor | None = None
+                    compact_bt: torch.Tensor | None = None
+                    u_cnt = 0
+                    if num_reqs == 1 and 1 <= n_cols <= max_deq_blks:
+                        # Single-request fast path: blocks within one sequence are already distinct ->
+                        # ZERO torch.unique, ZERO D2H sync, ZERO scatter!
+                        uniq_blks = bt_full[0, :n_cols]
+                        compact_bt = _get_arange_i32(bt_full.device, n_cols).unsqueeze(0)
+                        u_cnt = n_cols
+                    else:
+                        # Cache `(uniq_blks, compact_bt, u_cnt)` on `fc` across all 10 QSA layers in
+                        # this forward step (identical block_table & seq_lens -> 10x -> 1x torch.unique!).
+                        step_key = (
+                            int(bt_full.data_ptr()),
+                            int(seq_lens.data_ptr()),
+                            num_reqs,
+                            n_cols,
+                            max_sl,
+                            state.gpu_blocks,
+                            max_deq_blks,
+                        )
+                        step_cache = getattr(fc, "_q4s_qsa_uniq_blk_cache", None)
+                        if step_cache is not None and step_cache[0] == step_key:
+                            _, uniq_blks, compact_bt, u_cnt = step_cache
+                        else:
+                            bt_sub = bt_full[:num_reqs, :n_cols]
+                            req_blks = (seq_lens[:num_reqs] + (state.block_size - 1)) // state.block_size
+                            col_ids = _get_arange_i32(bt_sub.device, n_cols).unsqueeze(0)
+                            valid_mask = (
+                                (col_ids < req_blks.unsqueeze(1))
+                                & (bt_sub >= 0)
+                                & (bt_sub < state.gpu_blocks)
+                            )
+                            valid_vals = bt_sub[valid_mask]
+                            if valid_vals.numel() > 0:
+                                uniq_blks, inv = torch.unique(
+                                    valid_vals, sorted=False, return_inverse=True
+                                )
+                                u_cnt = int(uniq_blks.numel())
+                                if 1 <= u_cnt <= max_deq_blks:
+                                    compact_bt = torch.zeros(
+                                        (num_reqs, n_cols), dtype=torch.int32, device=bt_sub.device
+                                    )
+                                    compact_bt[valid_mask] = inv.to(torch.int32)
+                                else:
+                                    uniq_blks = None
+                                    compact_bt = None
+                            try:
+                                fc._q4s_qsa_uniq_blk_cache = (step_key, uniq_blks, compact_bt, u_cnt)
+                            except Exception:
+                                pass
+
+                    if uniq_blks is not None and compact_bt is not None and 1 <= u_cnt <= max_deq_blks:
+                        tmp_kv = torch.empty(
+                            (u_cnt, 2, state.block_size, 1, 256),
+                            dtype=torch.float16,
+                            device=query.device,
+                        )
+                        state.dequant_blocks_fp16(
+                            uniq_blks if uniq_blks.dtype == torch.int32 else uniq_blks.to(torch.int32),
+                            tmp_kv,
+                        )
+                        compact_meta = copy.copy(main_metadata)
+                        compact_meta.block_table = compact_bt
+                        self.impl.forward_qsa(
+                            self,
+                            query,
+                            key,
+                            value,
+                            tmp_kv,
+                            compact_meta,
+                            output,
+                            token_to_req=side_metadata.token_to_req,
+                            output_gate=output_gate,
+                            query_positions=side_metadata.logical_positions,
+                            sequence_lengths=side_metadata.seq_lens,
+                            dense_short_context=False,
+                            dense_short_prefill=dense_prefill,
+                        )
+                        _sm70_dump_qwen_layer_tensor(
+                            "qsa_core_out",
+                            self.indexer.layer_id,
+                            "qsa",
+                            output[:num_tokens],
+                        )
+                        return
+
+            if num_tokens < output.shape[0]:
+                output[num_tokens:].zero_()
+
+            state._step_dense = dense
+            try:
+                self.host_kv_forward(
+                    query[:num_tokens],
+                    selected,
+                    main_metadata.block_table,
+                    tok_to_req,
+                    log_pos,
+                    side_metadata.seq_lens,
+                    output[:num_tokens],
+                    output_gate[:num_tokens] if output_gate is not None else None,
+                    metadata=main_metadata,
+                )
+            finally:
+                state._step_dense = False
+
+            _sm70_dump_qwen_layer_tensor(
+                "qsa_core_out",
+                self.indexer.layer_id,
+                "qsa",
                 output[:num_tokens],
-                output_gate[:num_tokens] if output_gate is not None else None,
-                metadata=main_metadata,
             )
         finally:
-            state._step_dense = False
-
-        _sm70_dump_qwen_layer_tensor(
-            "qsa_core_out",
-            self.indexer.layer_id,
-            "qsa",
-            output[:num_tokens],
-        )
+            if state._pending_host_write_ev is not None:
+                torch.cuda.current_stream(query.device).wait_event(state._pending_host_write_ev)
+                state._pending_host_write_ev = None
 
     def _nvfp4_host_kv_forward(
         self: Any,
