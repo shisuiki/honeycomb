@@ -275,6 +275,35 @@ def install() -> None:
     except Exception:
         pass
 
+    # Guard 1Cat-vLLM v1.6.1's stock FP8-only PLE prefetch against packed GGUF tables
+    # when q4sfuse.ple_bf16's native Q8_0 UVA prefetch hook is disabled (Q4S_PLE_PREC=off).
+    try:
+        import vllm.models.qwen4_exp.nvidia.ple_layer as _ple_mod
+
+        _PLELayerCls = getattr(_ple_mod, "Qwen4ExpPLELayer", None)
+        if (
+            _PLELayerCls is not None
+            and hasattr(_PLELayerCls, "_supports_sm70_ple_prefetch")
+            and not getattr(_PLELayerCls, "_q4s_gguf_prefetch_guarded", False)
+        ):
+            _orig_supports_prefetch = _PLELayerCls._supports_sm70_ple_prefetch
+
+            def _guarded_supports_sm70_ple_prefetch(self: Any) -> bool:
+                ple_emb = getattr(self, "ple_embedding", None)
+                table = getattr(ple_emb, "ngram_embedding", None) if ple_emb is not None else None
+                if (
+                    table is not None
+                    and not hasattr(table, "weight_scale")
+                    and getattr(table, "_q4s_uva_table", None) is None
+                ):
+                    return False
+                return _orig_supports_prefetch(self)
+
+            _PLELayerCls._supports_sm70_ple_prefetch = _guarded_supports_sm70_ple_prefetch
+            _PLELayerCls._q4s_gguf_prefetch_guarded = True
+    except Exception:
+        pass
+
     log.info(
         "q4sfuse.gguf_adapter: enabled Unsloth Qwen4-35B-A3B-GGUF fused tensor adapter "
         "(hc_*_down_inject, attn_qkv_gate, ssm_beta_alpha)"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "honeycomb-kv"
-version = "0.1.0"
+version = "0.3.1"
 description = "3-tier hybrid KV cache offloading (VRAM -> Host DRAM -> Fixed-Size O_DIRECT Flash Ring) with atomic Host-UVA refinement slab preservation for Honeycomb models on 1Cat-vLLM."
 requires-python = ">=3.10"
 

@@ -2,6 +2,35 @@
 
 All notable changes to Honeycomb are documented in this file.
 
+## [v0.3.1] — 2026-12-10
+
+### Added
+- **Qwen4-35B-A3B GGUF (`UD-Q6_K_XL`, `Q8_0`, `UD-Q8_K_XL`) first-class Volta `sm_70` serving stack in `packages/q4sfuse`**:
+  - Full-width **EP4 GGUF MoE** (`ep4_moe_gguf.py`, `q4s_ep4_gguf_moe.cu`, `q4s_ep4_gguf_prefill.cu`) + zero-spill **`Q8_0` dense/LM-head GEMV & `HMMA` kernels** (`gguf_dense.py`, `q4s_q8_0_dense.cu`) + seamless `1Cat-vLLM v1.6.1` GGUF adapter (`gguf_adapter.py`).
+  - Delivers **`~2×` lower KLD** (`0.036–0.040`) than NVFP4 (`0.070`), **`443.1 tok/s`** `S=16` (`199 ms` `S=1` TTFT), **`1,025 tok/s`** `C=16`, and **`934.5K` GPU KV (`5.3×` stock `v1.6.1`, `84%` of NVFP4)** on `UD-Q6_K_XL`; **`382.9 tok/s`** `S=8`, **`15.92K tok/s`** `1×16K` prefill, **`995 tok/s`** `C=16`, and **`458.8K` GPU KV (`4.6×` stock)** on `UD-Q8_K_XL`.
+  - Added [`qwen4_35b_a3b_gguf_performance.png`](docs/assets/qwen4_35b_a3b_gguf_performance.png) and full GGUF benchmarks & configuration reference in [`docs/qwen4-35b-a3b.md`](docs/qwen4-35b-a3b.md).
+- **`packages/honeycomb-kv`: 3-Tier Hybrid KV Cache Offloading Plugin (`VRAM → Pinned Host DRAM → Fixed-Size O_DIRECT Flash Ring`)**:
+  - Plugs into `1Cat-vLLM`'s `OffloadingConnector` (`HoneycombTieredOffloadingSpec`) with atomic Host-UVA refinement slab preservation across evictions/restores for hybrid GDN+QSA and GDN+Full-Attn models (`100%` multi-needle recall, `>4×` returning-session TTFT reduction, `≥90%` external prefix hits on `S >> C` workloads).
+- **Volta `52 KiB` SM-Split Async Host-UVA Prefill & `4×` TP4 Masked PLE Gather (`q4sfuse`)**:
+  - Configurable pinned-host PLE precision (`Q4S_PLE_PREC=auto|fp8|q8_0|bf16|off`, defaulting to `fp8` on NVFP4 / `q8_0` on GGUF) with `4×` masked TP4 gather over NVLink `HCX`.
+  - Disjoint-SM `52 KiB` SMEM async Host-UVA prefill slab writes (`Q4S_UVA_SM_SPLIT=1`, `Q4S_UVA_AUX_SMEM=53248`, `Q4S_QSA_AUX_SMS=8`) overlapping PCIe/Host-DRAM transfers with Tensor-Core prefill (`>40%` wall-time reduction in `229 W` power-capped SM-split microbenchmarks; lifts Q4S NVFP4 Host-UVA `S=16` retention to **`90.9%`** `int8+kv` / **`84.1%`** `fp16+kv`).
+- **`1Cat-vLLM v1.6.1` Convex-Hull Swarm & Dynamic-Batching Optimizations**:
+  - Added `B_pad=12` FULL CUDA graph bucket (eliminating the `B=8 → 9` step-time cliff), concurrency-adaptive `Q4S_SPEC_K="7@1,5@4,4@7"` (`spec_k.py`), `Q4S_SPARSE_TARGET=1` sparse verifier pruning, deduplicated score-sieve refinement (`Q4S_REFINE_DEDUP=1`, `Q4S_QSA_SCORE_SIEVE=1`), and DP=2 prefix-cache-aware serving & startup AOT Triton warmup tools ([`tools/dp2_prefix_router.py`](tools/dp2_prefix_router.py), [`tools/vllm_aot_warmup.py`](tools/vllm_aot_warmup.py)).
+- **Unified `tests/` Architecture, Reference Trace Archive & GitHub Actions CI/CD**:
+  - Consolidated CPU unit tests, Volta `sm_70` CUDA parity suites, microbenchmarks, multi-config sweep scripts (`tests/benchmarks/sweeps/sweep_v031_cards.sh`), and sanitized serving/benchmark traces (`tests/traces/`) with automated GitHub Actions CI (`ci.yml`), headless `sm_70` NVCC zero-spill audit (`sm70-cuda-build.yml`), V100 hardware dispatch (`v100-hardware-tests.yml`), and tagged wheel release CD (`release.yml`).
+- **Full 28-Config `1Cat-vLLM v1.6.1` (`1053 MHz` HBM2, 4-ch DRAM) 4-Card Sweep & Refreshed Assets**:
+  - **Qwen4-35B-A3B NVFP4**: **`465.8 tok/s`** `S=16` (`+23.9%` vs `v0.3.0b`), **`16.73K`** `1×16K` prefill, **`275 ms`** `S=1` / **`324 ms`** `S=8` TTFT, **`1.11M` GPU KV** (`2.89×` stock `v1.6.1 MTP4`); Host-UVA `int8+kv` **`423.2`** (`+37.7%`), `fp16+v` **`408.9`** (`+44.1%`), `fp16+kv` **`391.6 tok/s`** (`+41.3%`) — all beating stock `MTP4` max (`390.8` @ `S=8`) at `2×` users.
+  - **Qwen3.8-27B**: **`258.2 tok/s`** `S=16` (`2.60×` stock `v1.6.1 FP8`), **`4,809 tok/s`** `1×8K` / **`4,496 tok/s`** `1×32K` prefill, **`1,197.5 tok/s`** `C=16` (`FP8`); `TurboQuant K6V4` **`247.2 tok/s`** `S=16` (`95.7%` of FP8) and **`1,024.6 tok/s`** `C=32`; `TS-QJL2` **`179.2 / 154.4 / 142.2 tok/s`** `S=16` (`+11%..+38%` vs `v0.3.0b`).
+  - **Inkling-2-Mini**: **`431.4 tok/s`** `S=16` (`+10%–13%` across `S=1/4/8`, `303 ms` `S=8` TTFT), **`2,341.1 tok/s`** `C=32` (`FP8`, `836.4K` KV), **`379.2 tok/s`** `S=16` / **`1,956.1 tok/s`** `C=32` (`K6V4`), **`358.1 tok/s`** `S=16` (`TS-QJL2 K6V4`, `1.13M` KV).
+  - Archived all 28 compact JSON baselines under [`tests/traces/card_results_v031/`](tests/traces/card_results_v031/) and regenerated [`honeycomb_splash.png`](docs/assets/honeycomb_splash.png) and all four performance cards; unified all four package versions to `0.3.1`.
+
+### Fixed
+- **Fixed `PartialPrefixCache` async CoW eviction race under dynamic batching (`q4sfuse`)**: eliminated simultaneous token collapse at `B ≥ 9..12` when 12+ concurrent agents shared near-identical prefixes.
+- **Fixed CUDA-graph dangling scratch pointers on oversized eager batches (`q4sfuse`)**: prevents scratch buffer reallocation from invalidating captured graph addresses during mixed/oversized eager steps.
+- **Guarded `1Cat-vLLM v1.6.1` SM70 PLE prefetch check for `Qwen4ExpPackedGGUFEmbedding` (`gguf_adapter.py`)**: avoids `AttributeError: weight_scale` when running stock GGUF with `Q4S_PLE_PREC=off`.
+
+---
+
 ## [v0.3.0b] — 2026-12-05
 
 ### Added

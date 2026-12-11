@@ -1,0 +1,13 @@
+{
+  "label": "q4s_v161_ep4_dfly2_fp16kv",
+  "panels": {},
+  "boot_s": 144,
+  "kv_cache_tokens": 446763,
+  "max_conc_x": 13.63,
+  "spec_decode_num_drafts_total": 15.0,
+  "spec_decode_num_draft_tokens_total": 105.0,
+  "spec_decode_num_accepted_tokens_total": 42.0,
+  "prefix_cache_hits_total": 0.0,
+  "prefix_cache_queries_total": 10.0,
+  "overall_tau": 3.8
+}

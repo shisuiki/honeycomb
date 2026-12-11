@@ -1,0 +1,221 @@
+{
+  "label": "q27_v161_stock_mtp4_fp8",
+  "model": "qwen3.8-27b",
+  "context_mode": "long",
+  "timestamp": "2026-12-10T14:18:54Z",
+  "panels": {
+    "agentic": {
+      "1": {
+        "sessions": 1,
+        "n_ok": 3,
+        "n_err": 0,
+        "wall_s": 10.374,
+        "total_prompt_tokens": 57242,
+        "total_output_tokens": 1536,
+        "mean_prompt_tokens": 19080.7,
+        "max_prompt_tokens": 19416,
+        "agg_out_tok_s": 148.07,
+        "interactivity_tok_s_p50": 294.38,
+        "interactivity_tok_s_mean": 285.78,
+        "ttft_ms_p50": 284.1,
+        "ttft_ms_p95": 3844.0,
+        "itl_ms_p99": 13.0
+      },
+      "4": {
+        "sessions": 4,
+        "n_ok": 12,
+        "n_err": 0,
+        "wall_s": 29.03,
+        "total_prompt_tokens": 215446,
+        "total_output_tokens": 6144,
+        "mean_prompt_tokens": 17953.8,
+        "max_prompt_tokens": 29067,
+        "agg_out_tok_s": 211.64,
+        "interactivity_tok_s_p50": 135.38,
+        "interactivity_tok_s_mean": 121.48,
+        "ttft_ms_p50": 704.7,
+        "ttft_ms_p95": 13777.9,
+        "itl_ms_p99": 581.4
+      },
+      "8": {
+        "sessions": 8,
+        "n_ok": 24,
+        "n_err": 0,
+        "wall_s": 55.563,
+        "total_prompt_tokens": 441008,
+        "total_output_tokens": 12288,
+        "mean_prompt_tokens": 18375.3,
+        "max_prompt_tokens": 29907,
+        "agg_out_tok_s": 221.15,
+        "interactivity_tok_s_p50": 78.06,
+        "interactivity_tok_s_mean": 72.05,
+        "ttft_ms_p50": 966.2,
+        "ttft_ms_p95": 30070.4,
+        "itl_ms_p99": 1021.0
+      },
+      "16": {
+        "sessions": 16,
+        "n_ok": 48,
+        "n_err": 0,
+        "wall_s": 247.724,
+        "total_prompt_tokens": 866150,
+        "total_output_tokens": 24576,
+        "mean_prompt_tokens": 18044.8,
+        "max_prompt_tokens": 29439,
+        "agg_out_tok_s": 99.21,
+        "interactivity_tok_s_p50": 7.87,
+        "interactivity_tok_s_mean": 10.96,
+        "ttft_ms_p50": 17268.3,
+        "ttft_ms_p95": 60831.6,
+        "itl_ms_p99": 1184.6
+      }
+    },
+    "prefill": {
+      "1x128": {
+        "batch": 1,
+        "target_len": 128,
+        "actual_total_tokens": 301,
+        "ttft_ms_median": 113.3,
+        "prefill_tok_s": 2339.9,
+        "n_err": 0
+      },
+      "1x256": {
+        "batch": 1,
+        "target_len": 256,
+        "actual_total_tokens": 483,
+        "ttft_ms_median": 132.1,
+        "prefill_tok_s": 2983.0,
+        "n_err": 0
+      },
+      "4x128": {
+        "batch": 4,
+        "target_len": 128,
+        "actual_total_tokens": 1188,
+        "ttft_ms_median": 321.4,
+        "prefill_tok_s": 3197.7,
+        "n_err": 0
+      },
+      "1x1K": {
+        "batch": 1,
+        "target_len": 1024,
+        "actual_total_tokens": 1280,
+        "ttft_ms_median": 285.6,
+        "prefill_tok_s": 4082.2,
+        "n_err": 0
+      },
+      "1x4K": {
+        "batch": 1,
+        "target_len": 4096,
+        "actual_total_tokens": 3936,
+        "ttft_ms_median": 868.2,
+        "prefill_tok_s": 4533.4,
+        "n_err": 0
+      },
+      "1x8K": {
+        "batch": 1,
+        "target_len": 8192,
+        "actual_total_tokens": 8397,
+        "ttft_ms_median": 2003.2,
+        "prefill_tok_s": 4183.8,
+        "n_err": 0
+      },
+      "1x16K": {
+        "batch": 1,
+        "target_len": 16384,
+        "actual_total_tokens": 17233,
+        "ttft_ms_median": 4133.3,
+        "prefill_tok_s": 4159.2,
+        "n_err": 0
+      },
+      "1x32K": {
+        "batch": 1,
+        "target_len": 28000,
+        "actual_total_tokens": 28308,
+        "ttft_ms_median": 7178.6,
+        "prefill_tok_s": 3987.9,
+        "n_err": 0
+      }
+    },
+    "decode": {
+      "1": {
+        "C": 1,
+        "n_ok": 1,
+        "n_err": 0,
+        "wall_s": 5.43,
+        "out_len": 192,
+        "overlap_s": 0.697,
+        "kv_overflow_queue": false,
+        "total_prompt_tokens": 19355,
+        "mean_prompt_tokens": 19355.0,
+        "max_prompt_tokens": 19355,
+        "agg_decode_tok_s": 271.1,
+        "sum_req_decode_tok_s": 274.2,
+        "per_user_tok_s_p50": 274.22,
+        "method": "overlap_window"
+      },
+      "4": {
+        "C": 4,
+        "n_ok": 4,
+        "n_err": 0,
+        "wall_s": 19.51,
+        "out_len": 192,
+        "overlap_s": 0.607,
+        "kv_overflow_queue": false,
+        "total_prompt_tokens": 74157,
+        "mean_prompt_tokens": 18539.2,
+        "max_prompt_tokens": 28784,
+        "agg_decode_tok_s": 796.2,
+        "sum_req_decode_tok_s": 295.8,
+        "per_user_tok_s_p50": 25.94,
+        "method": "overlap_window"
+      },
+      "8": {
+        "C": 8,
+        "n_ok": 8,
+        "n_err": 0,
+        "wall_s": 38.37,
+        "out_len": 192,
+        "overlap_s": 0.365,
+        "kv_overflow_queue": false,
+        "total_prompt_tokens": 145924,
+        "mean_prompt_tokens": 18240.5,
+        "max_prompt_tokens": 28171,
+        "agg_decode_tok_s": 997.3,
+        "sum_req_decode_tok_s": 284.5,
+        "per_user_tok_s_p50": 10.45,
+        "method": "overlap_window"
+      },
+      "16": {
+        "C": 16,
+        "n_ok": 16,
+        "n_err": 0,
+        "wall_s": 86.57,
+        "out_len": 640,
+        "overlap_s": 7.608,
+        "kv_overflow_queue": false,
+        "total_prompt_tokens": 292531,
+        "mean_prompt_tokens": 18283.2,
+        "max_prompt_tokens": 28822,
+        "agg_decode_tok_s": 796.3,
+        "sum_req_decode_tok_s": 436.7,
+        "per_user_tok_s_p50": 22.15,
+        "method": "overlap_window"
+      },
+      "32": {
+        "C": 32,
+        "skipped_overflow": true,
+        "est_kv": 678174,
+        "kv_capacity": 659828
+      }
+    }
+  },
+  "boot_s": 121,
+  "kv_cache_tokens": 659828,
+  "max_conc_x": 20.14,
+  "spec_decode_num_drafts_total": 18031.0,
+  "spec_decode_num_draft_tokens_total": 72124.0,
+  "spec_decode_num_accepted_tokens_total": 39392.0,
+  "prefix_cache_hits_total": 483456.0,
+  "prefix_cache_queries_total": 2244189.0,
+  "overall_tau": 3.185
+}

@@ -165,3 +165,33 @@ def test_v160_card_results_valid_schema() -> None:
         assert isinstance(obj, dict)
         assert "label" in obj and "panels" in obj
         assert obj.get("kv_cache_tokens", 0) > 0
+
+
+def test_v031_card_results_valid_schema_and_regressions() -> None:
+    d = TRACES_DIR / "card_results_v031"
+    cards = sorted(d.glob("*.json"))
+    assert len(cards) == 28, f"Expected all 28 v0.3.1 sweep JSONs, found {len(cards)}"
+    by_stem = {}
+    for c in cards:
+        obj = json.loads(c.read_text())
+        assert isinstance(obj, dict)
+        assert "label" in obj and "panels" in obj
+        assert obj.get("kv_cache_tokens", 0) > 0
+        by_stem[c.stem] = obj
+
+    # Verify headline v0.3.1 / 1Cat-vLLM v1.6.1 S=16 & KV capacity invariants across all 3 models
+    q4s_fp4 = by_stem["q4s_v161_s874_refine_off"]
+    q4s_i8 = by_stem["q4s_v161_s874_refine_int8kv"]
+    q4s_q6 = by_stem["q4s_v161_gguf_q6kxl_refine_off"]
+    q4s_st = by_stem["q4s_v161_stock_mtp4"]
+    q27_fp8 = by_stem["q27_v161_fp8_dfly2"]
+    q27_st = by_stem["q27_v161_stock_mtp4_fp8"]
+    ink_fp8 = by_stem["ink_v161_fp8_dfly2"]
+
+    assert q4s_fp4["panels"]["agentic"]["16"]["agg_out_tok_s"] > 440.0
+    assert q4s_i8["panels"]["agentic"]["16"]["agg_out_tok_s"] > 400.0
+    assert q4s_q6["panels"]["agentic"]["16"]["agg_out_tok_s"] > 420.0
+    assert q4s_fp4["kv_cache_tokens"] > q4s_st["kv_cache_tokens"] * 2.5
+    assert q27_fp8["panels"]["agentic"]["16"]["agg_out_tok_s"] > q27_st["panels"]["agentic"]["16"]["agg_out_tok_s"] * 2.4
+    assert ink_fp8["panels"]["agentic"]["16"]["agg_out_tok_s"] > 420.0
+    assert ink_fp8["panels"]["decode"]["32"]["agg_decode_tok_s"] > 2200.0
